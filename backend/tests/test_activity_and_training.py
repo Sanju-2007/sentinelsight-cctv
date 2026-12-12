@@ -481,3 +481,57 @@ async def test_live_playback_invokes_pose_and_action_providers_when_loaded(
         activity_manager.set_pose_provider(RTMPoseOnnxProvider())
         activity_manager.set_action_provider(VideoMAEActionProvider())
 
+
+def test_zone_dwell_and_restricted_zone_attribution() -> None:
+    """Zone dwell requires staying inside a zone >=4s, and restricted entry attributes exact restricted zone."""
+    zones = [
+        ZoneDef(
+            zone_key="zone_aisle",
+            name="Main Aisle",
+            zone_type="general",
+            polygon_points=[[0.0, 0.0], [0.4, 0.0], [0.4, 1.0], [0.0, 1.0]],
+            is_restricted=False,
+        ),
+        ZoneDef(
+            zone_key="zone_vault",
+            name="Restricted Vault",
+            zone_type="restricted_area",
+            polygon_points=[[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]],
+            is_restricted=True,
+        ),
+    ]
+
+    # 1. Track outside ALL zones for 6s must stay WALKING, NOT ZONE_DWELL
+    sm_outside = TemporalActivityStateMachine(frame_width=100, frame_height=100)
+    for t in (0.0, 3.0, 6.0):
+        sm_outside.process_frame(
+            t,
+            [FrameTrackInput("Person #101", (41, 10, 49, 90), 0.9)],
+            [],
+            zones,
+        )
+    out_acts = {a.activity_label: a for a in sm_outside.summarize()}
+    assert "ZONE_DWELL" not in out_acts
+    assert "WALKING" in out_acts
+
+    # 2. Track lingering inside zone_aisle for 5s emits ZONE_DWELL with zone_key='zone_aisle'
+    sm_dwell = TemporalActivityStateMachine(frame_width=100, frame_height=100)
+    for t in (0.0, 2.5, 5.0):
+        sm_dwell.process_frame(
+            t,
+            [FrameTrackInput("Person #102", (10, 10, 30, 80), 0.9)],
+            [],
+            zones,
+        )
+    dwell_acts = {a.activity_label: a for a in sm_dwell.summarize()}
+    assert "ZONE_DWELL" in dwell_acts
+    assert dwell_acts["ZONE_DWELL"].zone_key == "zone_aisle"
+
+    # 3. Visiting normal zone_aisle first, then restricted zone_vault -> attributes zone_vault
+    sm_res = TemporalActivityStateMachine(frame_width=100, frame_height=100)
+    sm_res.process_frame(0.0, [FrameTrackInput("Person #103", (10, 10, 30, 80), 0.9)], [], zones)
+    sm_res.process_frame(1.0, [FrameTrackInput("Person #103", (60, 10, 80, 80), 0.9)], [], zones)
+    res_acts = {a.activity_label: a for a in sm_res.summarize()}
+    assert "ENTERING_RESTRICTED_ZONE" in res_acts
+    assert res_acts["ENTERING_RESTRICTED_ZONE"].zone_key == "zone_vault"
+

@@ -2,7 +2,7 @@
 
 A modular, privacy-first intelligent CCTV monitoring, temporal incident-detection, and human-review platform built with FastAPI, PostgreSQL, React, TypeScript, and pluggable AI inference providers.
 
-> **Current Implementation Status: All Phases (1–9) Complete**
+> **Current Implementation Status: Prototype phases 1–9 implemented; production readiness and detection coverage are not established.**
 > - **Phase 1**: Project layout, PostgreSQL 15-table schema + Alembic migrations, FastAPI core API, Docker Compose, and White/Blue/Black dashboard.
 > - **Phase 2**: MP4/MOV/AVI/MKV/WEBM uploads, OpenCV decoding & frame extraction, bounded-queue ingestion workers, RTSP reconnection, MJPEG live streaming, and integrated Live Monitor UI.
 > - **Phase 3**: Pluggable `ObjectDetectorProvider` interface + `RTDetrV2Detector` (`PekingU/rtdetr_v2_r18vd`, Apache-2.0), custom class mapping (`ai/detection/class_mapping.json`), PostgreSQL `detections` & `model_registry` persistence, and bounding-box visualization.
@@ -36,6 +36,9 @@ A modular, privacy-first intelligent CCTV monitoring, temporal incident-detectio
 ## Quick Start (Local Development)
 
 See [docs/setup.md](docs/setup.md) for detailed instructions.
+
+See [docs/smart_rules.md](docs/smart_rules.md) for the currently supported
+Smart Rule events and the limits of natural-language rule drafting.
 
 1. Copy `.env.example` to `.env` and verify PostgreSQL connection settings.
 2. Backend:

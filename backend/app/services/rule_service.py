@@ -56,6 +56,11 @@ async def create_draft_rule(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"CameraZone {payload.zone_id} not found.",
             )
+        if payload.camera_id is not None and zone.camera_id != payload.camera_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The selected zone does not belong to the selected camera.",
+            )
 
     rule = MonitoringRule(
         rule_name=payload.rule_name,
@@ -95,6 +100,7 @@ async def activate_rule(
     rule = await get_rule_or_404(db, rule_id)
     rule.status = "active"
     rule.approved_at = utc_now()
+    rule.approved_by = actor.user_id if actor is not None else None
     db.add(
         AuditLog(
             **audit_actor_fields(actor),
@@ -117,19 +123,31 @@ async def update_rule(
 ) -> MonitoringRule:
     rule = await get_rule_or_404(db, rule_id)
     data = payload.model_dump(exclude_unset=True)
+    requested_status = data.pop("status", None)
+    changed_fields = bool(data)
+    if requested_status is not None:
+        rule.status = requested_status
     if "schedule" in data and data["schedule"] is not None:
         rule.schedule = payload.schedule.model_dump()  # type: ignore[union-attr]
         data.pop("schedule")
     for k, v in data.items():
         setattr(rule, k, v)
-    rule.rule_version += 1
+    if changed_fields:
+        rule.rule_version += 1
+        if rule.status == "active":
+            rule.status = "draft"
+        rule.approved_at = None
+        rule.approved_by = None
     db.add(
         AuditLog(
             **audit_actor_fields(actor),
             action="rule.updated",
             resource_type="monitoring_rule",
             resource_id=str(rule.id),
-            details={"updated_fields": list(payload.model_dump(exclude_unset=True).keys())},
+            details={
+                "updated_fields": list(payload.model_dump(exclude_unset=True).keys()),
+                "requires_reapproval": changed_fields,
+            },
         )
     )
     await db.commit()

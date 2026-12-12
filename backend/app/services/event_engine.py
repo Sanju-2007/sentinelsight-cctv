@@ -154,6 +154,7 @@ def select_matching_active_rule(
     event_ts: datetime,
     evidence_objects: tuple[str, ...] | list[str] = (),
     evidence_summary: str = "",
+    target_class: str | None = None,
 ):
     """Select highest-priority matching rule (exact match first, enforcing rule.conditions)."""
     allowed = set(candidate_rule_event_types(rule_event_type))
@@ -163,6 +164,13 @@ def select_matching_active_rule(
         if rule.camera_id is not None and rule.camera_id != camera_id:
             continue
         if rule.zone_id is not None and rule.zone_id != zone_id:
+            continue
+        configured_target = str(getattr(rule, "target_class", "") or "").strip().upper()
+        observed_target = str(target_class or "").strip().upper()
+        observed_targets = {observed_target, *(str(obj).strip().upper() for obj in evidence_objects)}
+        if observed_target == "OBJECT":
+            observed_targets.add("OBJECT")
+        if configured_target and configured_target not in {"ANY", *observed_targets}:
             continue
         if not is_timestamp_in_schedule(event_ts, rule.schedule):
             continue
@@ -184,6 +192,7 @@ async def _find_matching_active_rule(
     event_ts: datetime,
     evidence_objects: tuple[str, ...] | list[str] = (),
     evidence_summary: str = "",
+    target_class: str | None = None,
 ) -> tuple[MonitoringRule | None, bool]:
     """Find matching active rule (exact type first, then catch-all suspicious_activity)."""
     candidate_types = candidate_rule_event_types(rule_event_type)
@@ -201,6 +210,7 @@ async def _find_matching_active_rule(
         event_ts=event_ts,
         evidence_objects=evidence_objects,
         evidence_summary=evidence_summary,
+        target_class=target_class,
     )
     return matched, False
 
@@ -454,6 +464,7 @@ async def evaluate_frame_batches_for_incidents(
             event_ts=event_start_ts,
             evidence_objects=act.evidence_objects,
             evidence_summary=act.evidence_summary,
+            target_class="PERSON" if act.track_label else "OBJECT",
         )
         # Routine activities only escalate to alerts if explicitly matched by an active Smart Rule
         if act.is_normal and matched_rule is None:

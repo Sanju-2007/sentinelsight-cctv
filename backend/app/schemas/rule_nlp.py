@@ -80,7 +80,7 @@ class MonitoringRuleUpdate(BaseModel):
     schedule: NLPRuleSchedule | None = None
     conditions: dict | None = None
     notification_enabled: bool | None = None
-    status: Literal["draft", "active", "paused", "archived"] | None = None
+    status: Literal["draft", "paused", "archived"] | None = None
 
 
 class MonitoringRuleOut(BaseModel):

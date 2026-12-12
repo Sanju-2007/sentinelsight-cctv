@@ -170,15 +170,21 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
             matched_cam_code = code
             break
     if not matched_cam_code:
-        cam_num = re.search(r"camera\s+#?(\d+)", low)
+        cam_num = re.search(r"\bcamera\s+#?(\d+)\b", low)
         if cam_num:
             num = cam_num.group(1)
             for cam in context.get("cameras", []):
                 if num in str(cam.get("camera_code", "")) or num in str(cam.get("name", "")):
                     matched_cam_code = str(cam["camera_code"])
                     break
+            if not matched_cam_code:
+                matched_cam_code = f"Camera #{num}"
+        else:
+            explicit_code = re.search(r"\b(CAM-[A-Z0-9_-]+)\b", prompt, re.IGNORECASE)
+            if explicit_code:
+                matched_cam_code = explicit_code.group(1)
 
-    # Match zone by key/name or common phrase
+    # Match zone by key/name or explicit zone_key / common phrase
     matched_zone_key: str | None = None
     for z in context.get("zones", []):
         zk = str(z.get("zone_key", ""))
@@ -187,7 +193,10 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
             matched_zone_key = zk
             break
     if not matched_zone_key:
-        if "storage" in low:
+        explicit_zone = re.search(r"\b(zone_[a-z0-9_]+|restricted_[a-z0-9_]+)\b", low)
+        if explicit_zone:
+            matched_zone_key = explicit_zone.group(1)
+        elif "storage" in low:
             matched_zone_key = "restricted_storage"
             rule_name = "Restricted Storage Entry"
         elif "warehouse" in low:

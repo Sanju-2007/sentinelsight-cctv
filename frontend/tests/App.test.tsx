@@ -372,6 +372,36 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
           );
         }
         if (url.endsWith("/nlp/interpret") && method === "POST") {
+          const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+          if (String(reqBody.prompt || "").toLowerCase().includes("unclear")) {
+            return new Response(
+              JSON.stringify({
+                original_prompt: reqBody.prompt,
+                intent: "Monitor 'zone_entry' for target 'person'",
+                interpreter_mode: "deterministic_fallback",
+                llm_available: false,
+                is_valid: false,
+                validation_messages: [
+                  "The request did not match a supported event type.",
+                ],
+                requires_admin_approval: true,
+                proposed_rule: {
+                  rule_name: mockRule.rule_name,
+                  description: reqBody.prompt,
+                  event_type: "zone_entry",
+                  target: "person",
+                  camera_code: null,
+                  zone_id: null,
+                  schedule: mockRule.schedule,
+                  conditions: mockRule.conditions,
+                  notification_enabled: true,
+                  human_review_required: true,
+                },
+                draft_rule: null,
+              }),
+              { status: 200 }
+            );
+          }
           return new Response(
             JSON.stringify({
               original_prompt: "Alert me if someone puts an item in their pocket.",
@@ -621,5 +651,26 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
     expect(
       await screen.findByText("INC-20261212-AB12CD")
     ).toBeInTheDocument();
+  });
+
+  it("displays clear validation guidance when an NLP rule prompt cannot be resolved", async () => {
+    window.location.hash = "#nlp";
+    render(<App />);
+
+    const promptInput = await screen.findByLabelText("Describe Your Alert Rule");
+    fireEvent.change(promptInput, {
+      target: { value: "unclear request around store" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Preview Rule/i }));
+
+    expect(
+      await screen.findByText(/Rule Needs Clarification \(Not Saved\)/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/did not match a supported event type/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Approve & Turn On Rule/i })
+    ).not.toBeInTheDocument();
   });
 });

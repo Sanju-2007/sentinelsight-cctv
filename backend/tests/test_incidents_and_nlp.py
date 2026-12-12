@@ -508,3 +508,124 @@ def test_smart_rule_watched_objects_and_keyword_filters() -> None:
     )
     assert matched is backpack_rule
 
+
+@pytest.mark.asyncio
+async def test_review_rule_safety_unclear_prompts_reapproval_and_target_class(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Unclear/unknown NLP prompts are rejected, edits clear approval, and target_class is enforced."""
+    from types import SimpleNamespace
+    from app.services.event_engine import select_matching_active_rule
+
+    nlp_manager.set_provider(None)
+
+    # 1. Unclear request must be marked invalid and never saved as a draft
+    unclear = await client.post(
+        "/api/v1/nlp/interpret",
+        json={"prompt": "Keep an eye on everything around here.", "save_as_draft": True},
+    )
+    assert unclear.status_code == 200
+    assert unclear.json()["is_valid"] is False
+    assert unclear.json()["draft_rule"] is None
+
+    # 2. Unknown camera reference must NOT silently become a global rule
+    bad_cam = await client.post(
+        "/api/v1/nlp/interpret",
+        json={
+            "prompt": "Alert me if someone falls near Camera 99.",
+            "save_as_draft": True,
+        },
+    )
+    assert bad_cam.status_code == 200
+    assert bad_cam.json()["is_valid"] is False
+    assert bad_cam.json()["draft_rule"] is None
+
+    # 3. Unknown zone reference must NOT silently become a global rule
+    bad_zone = await client.post(
+        "/api/v1/nlp/interpret",
+        json={
+            "prompt": "Alert me if someone enters zone_unknown_vault.",
+            "save_as_draft": True,
+        },
+    )
+    assert bad_zone.status_code == 200
+    assert bad_zone.json()["is_valid"] is False
+    assert bad_zone.json()["draft_rule"] is None
+
+    # 4. Creating a draft -> PATCH status='active' blocked (422); schedule edit reverts active rule to draft
+    draft_resp = await client.post(
+        "/api/v1/rules/draft",
+        json={
+            "rule_name": "After Hours Unattended Rule",
+            "event_type": "unattended_object",
+            "target_class": "object",
+            "schedule": {"start": "22:00", "end": "06:00", "timezone": "Asia/Kolkata"},
+        },
+    )
+    assert draft_resp.status_code == 201
+    rule_id = draft_resp.json()["id"]
+
+    direct_act = await client.patch(
+        f"/api/v1/rules/{rule_id}", json={"status": "active"}
+    )
+    assert direct_act.status_code == 422
+
+    act_resp = await client.post(f"/api/v1/rules/{rule_id}/activate")
+    assert act_resp.status_code == 200
+    assert act_resp.json()["status"] == "active"
+    assert act_resp.json()["approved_at"] is not None
+
+    # Editing ONLY the schedule must increment rule_version, revert to draft, and clear approval
+    edit_sched = await client.patch(
+        f"/api/v1/rules/{rule_id}",
+        json={"schedule": {"start": "20:00", "end": "07:00", "timezone": "Asia/Kolkata"}},
+    )
+    assert edit_sched.status_code == 200
+    edited = edit_sched.json()
+    assert edited["rule_version"] == 2
+    assert edited["status"] == "draft"
+    assert edited["approved_at"] is None
+    from app.models import MonitoringRule
+    row = (
+        await db_session.execute(
+            select(MonitoringRule).where(MonitoringRule.id == rule_id)
+        )
+    ).scalar_one()
+    assert row.approved_by is None
+
+    await client.delete(f"/api/v1/rules/{rule_id}")
+
+    # 5. Target class matching enforces configured target_class
+    obj_rule = SimpleNamespace(
+        rule_name="Object Target Only",
+        event_type="unattended_object",
+        camera_id=None,
+        zone_id=None,
+        schedule=None,
+        target_class="object",
+        conditions={},
+    )
+    now = datetime.now(UTC)
+    assert (
+        select_matching_active_rule(
+            [obj_rule],
+            rule_event_type="unattended_object",
+            camera_id=None,
+            zone_id=None,
+            event_ts=now,
+            target_class="PERSON",
+        )
+        is None
+    )
+    assert (
+        select_matching_active_rule(
+            [obj_rule],
+            rule_event_type="unattended_object",
+            camera_id=None,
+            zone_id=None,
+            event_ts=now,
+            target_class="OBJECT",
+        )
+        is obj_rule
+    )
+

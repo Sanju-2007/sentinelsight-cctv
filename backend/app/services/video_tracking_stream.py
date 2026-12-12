@@ -309,6 +309,7 @@ class _StreamRuleRef:
     camera_id: UUID | None
     zone_id: UUID | None
     schedule: dict | None
+    target_class: str = "person"
     conditions: dict | None = None
 
 
@@ -354,6 +355,7 @@ async def _load_stream_zones_and_rules(
                         camera_id=r.camera_id,
                         zone_id=r.zone_id,
                         schedule=r.schedule,
+                        target_class=r.target_class,
                         conditions=r.conditions,
                     )
                 )
@@ -472,6 +474,7 @@ def _evaluate_live_frame_alerts(
             event_ts=base_ts + timedelta(seconds=act.start_sec),
             evidence_objects=act.evidence_objects,
             evidence_summary=act.evidence_summary,
+            target_class="PERSON" if act.track_label else "OBJECT",
         )
         matched_rule_name = matched_rule.rule_name if matched_rule is not None else None
         if act.is_normal and matched_rule_name is None:

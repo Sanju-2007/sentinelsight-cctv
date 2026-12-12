@@ -110,6 +110,17 @@ async def interpret_monitoring_request(
         proposed = NLPValidatedRuleDraft.model_validate(raw_json)
 
     is_valid = True
+    if mode == "deterministic_fallback" and proposed.event_type == "zone_entry":
+        low_prompt = prompt.lower()
+        zone_intent = any(
+            term in low_prompt
+            for term in ("restricted", "zone", "area", "storage", "warehouse")
+        )
+        if not zone_intent:
+            is_valid = False
+            validation_messages.append(
+                "The request did not match a supported event type. Add a clear activity such as restricted-zone entry, falling, unattended object, shelf interaction, or item-to-bag movement."
+            )
 
     # Validate timezone
     try:
@@ -133,8 +144,9 @@ async def interpret_monitoring_request(
                 f"Matched camera {cam_match['camera_code']} ({cam_match['name']})."
             )
         else:
+            is_valid = False
             validation_messages.append(
-                f"Camera '{proposed.camera_code}' not registered yet; rule scoped globally until assigned."
+                f"Camera '{proposed.camera_code}' is not registered. The rule was not saved."
             )
 
     # Validate zone availability if specified
@@ -146,14 +158,20 @@ async def interpret_monitoring_request(
         )
         if z_match:
             matched_zone_id = z_match["id"]
-            if not matched_cam_id:
+            if matched_cam_id and matched_cam_id != z_match["camera_id"]:
+                is_valid = False
+                validation_messages.append(
+                    f"Zone '{z_match['zone_key']}' belongs to a different camera than '{proposed.camera_code}'. The rule was not saved."
+                )
+            elif not matched_cam_id:
                 matched_cam_id = z_match["camera_id"]
             validation_messages.append(
                 f"Matched configured zone '{z_match['zone_key']}' ({z_match['name']})."
             )
         else:
+            is_valid = False
             validation_messages.append(
-                f"Zone '{proposed.zone_id}' is not configured on a camera yet; configure it in Camera Management."
+                f"Zone '{proposed.zone_id}' is not configured. The rule was not saved."
             )
 
     # Validate model capability

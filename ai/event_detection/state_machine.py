@@ -105,6 +105,9 @@ class _TrackTemporalState:
     zones_visited: list[str] = field(default_factory=list)
     restricted_frames: int = 0
     restricted_first_sec: float | None = None
+    restricted_zone_key: str | None = None
+    active_zone_dwell: dict[str, tuple[float, float, int]] = field(default_factory=dict)
+    best_zone_dwell: dict[str, tuple[float, float, int]] = field(default_factory=dict)
     shelf_frames: int = 0
     near_product_frames: int = 0
     near_bag_frames: int = 0
@@ -195,20 +198,38 @@ class TemporalActivityStateMachine:
             st.positions.append((timestamp_sec, cx, cy))
             st.aspect_ratios.append(aspect)
 
+            inside_zones: set[str] = set()
             for z, poly in norm_zones:
                 if point_in_polygon(fx, fy, poly) or point_in_polygon(cx, cy, poly):
+                    inside_zones.add(z.zone_key)
                     if z.zone_key not in st.zones_visited:
                         st.zones_visited.append(z.zone_key)
                     if z.is_restricted:
                         st.restricted_frames += 1
                         if st.restricted_first_sec is None:
                             st.restricted_first_sec = timestamp_sec
+                            st.restricted_zone_key = z.zone_key
                     if z.zone_type == "shelf":
                         st.shelf_frames += 1
                         if "STATE_2_SHELF_ZONE_ASSOCIATED" not in st.stages:
                             st.stages.append("STATE_2_SHELF_ZONE_ASSOCIATED")
                             if st.concealment_state == "PERSON_DETECTED":
                                 st.concealment_state = "IN_SHELF_AREA"
+
+            # Maintain per-zone contiguous dwell windows (gap > 2.5s or exit resets active window)
+            for z_key in list(st.active_zone_dwell.keys()):
+                if z_key not in inside_zones:
+                    st.active_zone_dwell.pop(z_key, None)
+            for z_key in inside_zones:
+                prev = st.active_zone_dwell.get(z_key)
+                if prev is not None and (timestamp_sec - prev[1]) <= 2.5:
+                    updated = (prev[0], timestamp_sec, prev[2] + 1)
+                else:
+                    updated = (timestamp_sec, timestamp_sec, 1)
+                st.active_zone_dwell[z_key] = updated
+                best = st.best_zone_dwell.get(z_key)
+                if best is None or (updated[1] - updated[0]) > (best[1] - best[0]):
+                    st.best_zone_dwell[z_key] = updated
 
             # Check proximity to products/bottles/boxes and bags/backpacks
             px1, py1, px2, py2 = trk.bbox_xyxy
@@ -348,7 +369,7 @@ class TemporalActivityStateMachine:
                     ObservableActivityOutput(
                         activity_label="ENTERING_RESTRICTED_ZONE",
                         track_label=label,
-                        zone_key=next(iter(st.zones_visited), None),
+                        zone_key=st.restricted_zone_key,
                         start_sec=st.restricted_first_sec or st.first_sec,
                         end_sec=st.last_sec,
                         state="OBSERVED",
@@ -466,32 +487,64 @@ class TemporalActivityStateMachine:
                     )
                 )
             else:
-                # Normal walking/presence trajectory or extended dwell
+                # Normal walking trajectory, or genuine contiguous dwell inside a configured zone
                 disp = 0.0
                 if len(st.positions) >= 2:
                     _, x0, y0 = st.positions[0]
                     _, x1, y1 = st.positions[-1]
                     disp = round(math.hypot(x1 - x0, y1 - y0), 1)
-                dwell_sec = round(max(0.0, st.last_sec - st.first_sec), 1)
-                act_lbl = "ZONE_DWELL" if dwell_sec >= 4.0 else "WALKING"
-                activities.append(
-                    ObservableActivityOutput(
-                        activity_label=act_lbl,
-                        track_label=label,
-                        zone_key=st.zones_visited[0] if st.zones_visited else None,
-                        start_sec=st.first_sec,
-                        end_sec=st.last_sec,
-                        state="DWELLING" if act_lbl == "ZONE_DWELL" else "NORMAL_ACTIVITY",
-                        is_normal=True,
-                        is_experimental=False,
-                        confidence=None,
-                        evidence_summary=(
-                            f"{label} tracked for {dwell_sec}s across {len(st.positions)} frame(s) (net displacement {disp} px)."
-                        ),
-                        uncertainty_notes="Routine movement observed; flagged only if covered by an active monitoring rule.",
-                        supporting_stages=tuple(st.stages),
+                best_zone_key: str | None = None
+                best_zone_win: tuple[float, float, int] | None = None
+                for zk, win in st.best_zone_dwell.items():
+                    dur = win[1] - win[0]
+                    if dur >= 4.0 and win[2] >= 2 and (
+                        best_zone_win is None or dur > (best_zone_win[1] - best_zone_win[0])
+                    ):
+                        best_zone_key = zk
+                        best_zone_win = win
+
+                if best_zone_key is not None and best_zone_win is not None:
+                    z_start, z_end, z_frames = best_zone_win
+                    z_dwell_sec = round(max(0.0, z_end - z_start), 1)
+                    activities.append(
+                        ObservableActivityOutput(
+                            activity_label="ZONE_DWELL",
+                            track_label=label,
+                            zone_key=best_zone_key,
+                            start_sec=z_start,
+                            end_sec=z_end,
+                            state="DWELLING",
+                            is_normal=True,
+                            is_experimental=False,
+                            confidence=None,
+                            evidence_summary=(
+                                f"{label} remained inside zone '{best_zone_key}' for {z_dwell_sec}s "
+                                f"across {z_frames} sampled frame(s)."
+                            ),
+                            uncertainty_notes="Zone polygon dwell observed; flagged only if covered by an active monitoring rule.",
+                            supporting_stages=tuple(st.stages),
+                        )
                     )
-                )
+                else:
+                    track_sec = round(max(0.0, st.last_sec - st.first_sec), 1)
+                    activities.append(
+                        ObservableActivityOutput(
+                            activity_label="WALKING",
+                            track_label=label,
+                            zone_key=st.zones_visited[0] if st.zones_visited else None,
+                            start_sec=st.first_sec,
+                            end_sec=st.last_sec,
+                            state="NORMAL_ACTIVITY",
+                            is_normal=True,
+                            is_experimental=False,
+                            confidence=None,
+                            evidence_summary=(
+                                f"{label} tracked for {track_sec}s across {len(st.positions)} frame(s) (net displacement {disp} px)."
+                            ),
+                            uncertainty_notes="Routine movement observed; flagged only if covered by an active monitoring rule.",
+                            supporting_stages=tuple(st.stages),
+                        )
+                    )
 
         # 4. Unattended object check (scale-invariant clusters)
         for cl in self._unattended_clusters:

@@ -221,42 +221,63 @@ export function NlpAssistantPage({ rules, onRefresh }: NlpAssistantPageProps) {
           </form>
 
           {interpretResult && (
-            <div className="rounded-xl border border-[#1D4ED8] bg-[#F4F8FF] p-4 space-y-3">
+            <div
+              className={`rounded-xl border p-4 space-y-3 ${
+                interpretResult.is_valid
+                  ? "border-[#1D4ED8] bg-[#F4F8FF]"
+                  : "border-[#0A0A0A] bg-[#EFF6FF]"
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-sm font-bold text-[#0A0A0A]">
-                  Rule Preview: {interpretResult.proposed_rule.rule_name}
+                  {interpretResult.is_valid
+                    ? `Rule Preview: ${interpretResult.proposed_rule.rule_name}`
+                    : "Rule Needs Clarification (Not Saved)"}
                 </p>
-                {interpretResult.draft_rule && (
+                {interpretResult.draft_rule ? (
                   <StatusPill status={interpretResult.draft_rule.status} />
+                ) : (
+                  <StatusPill status={interpretResult.is_valid ? "draft" : "invalid"} />
                 )}
               </div>
 
-              <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
-                <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
-                  <dt className="font-semibold text-[#1E3A8A]">What to Watch</dt>
-                  <dd className="mt-1 font-bold text-[#0A0A0A]">
-                    {FRIENDLY_EVENT_LABELS[interpretResult.proposed_rule.event_type] ??
-                      interpretResult.proposed_rule.event_type}
-                  </dd>
-                </div>
-                <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
-                  <dt className="font-semibold text-[#1E3A8A]">Area / Camera</dt>
-                  <dd className="mt-1 font-bold text-[#0A0A0A]">
-                    {interpretResult.proposed_rule.zone_id ??
-                      interpretResult.proposed_rule.camera_code ??
-                      "All Cameras"}
-                  </dd>
-                </div>
-                <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
-                  <dt className="font-semibold text-[#1E3A8A]">Active Hours</dt>
-                  <dd className="mt-1 font-bold text-[#0A0A0A]">
-                    {interpretResult.proposed_rule.schedule.start} –{" "}
-                    {interpretResult.proposed_rule.schedule.end}
-                  </dd>
-                </div>
-              </dl>
+              {interpretResult.validation_messages.length > 0 && (
+                <ul className="space-y-1 rounded-lg border border-[#DBEAFE] bg-white px-3 py-2 text-xs text-[#1E3A8A]">
+                  {interpretResult.validation_messages.map((msg, idx) => (
+                    <li key={idx}>• {msg}</li>
+                  ))}
+                </ul>
+              )}
 
-              {interpretResult.draft_rule &&
+              {interpretResult.is_valid && (
+                <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+                  <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
+                    <dt className="font-semibold text-[#1E3A8A]">What to Watch</dt>
+                    <dd className="mt-1 font-bold text-[#0A0A0A]">
+                      {FRIENDLY_EVENT_LABELS[interpretResult.proposed_rule.event_type] ??
+                        interpretResult.proposed_rule.event_type}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
+                    <dt className="font-semibold text-[#1E3A8A]">Area / Camera</dt>
+                    <dd className="mt-1 font-bold text-[#0A0A0A]">
+                      {interpretResult.proposed_rule.zone_id ??
+                        interpretResult.proposed_rule.camera_code ??
+                        "All Cameras"}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg border border-[#DBEAFE] bg-white p-3">
+                    <dt className="font-semibold text-[#1E3A8A]">Active Hours</dt>
+                    <dd className="mt-1 font-bold text-[#0A0A0A]">
+                      {interpretResult.proposed_rule.schedule.start} –{" "}
+                      {interpretResult.proposed_rule.schedule.end}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+
+              {interpretResult.is_valid &&
+                interpretResult.draft_rule &&
                 interpretResult.draft_rule.status === "draft" && (
                   <button
                     type="button"
@@ -388,7 +409,10 @@ export function NlpAssistantPage({ rules, onRefresh }: NlpAssistantPageProps) {
                 {rules.map((r) => (
                   <tr key={r.id} className="hover:bg-[#F4F8FF]">
                     <th scope="row" className="px-3 py-2.5 font-bold text-[#0A0A0A]">
-                      {r.rule_name}
+                      {r.rule_name}{" "}
+                      <span className="ml-1 font-mono text-[10px] font-normal text-[#1E3A8A]">
+                        v{r.rule_version}
+                      </span>
                     </th>
                     <td data-label="Condition" className="px-3 py-2.5 font-medium text-[#1D4ED8]">
                       {FRIENDLY_EVENT_LABELS[r.event_type] ?? r.event_type}
