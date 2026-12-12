@@ -1,0 +1,389 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../src/App";
+
+const mockHealth = {
+  status: "healthy",
+  app_name: "SentinelSight AI CCTV Platform",
+  version: "0.1.0",
+  environment: "development",
+  timestamp_utc: "2026-12-10T06:00:00Z",
+  database: {
+    name: "postgresql",
+    status: "healthy",
+    detail: "Connected to PostgreSQL and responding to queries.",
+  },
+  storage: {
+    name: "storage",
+    status: "healthy",
+    detail: "Local development storage writable.",
+  },
+};
+
+const mockSystemStatus = {
+  status: "healthy",
+  timestamp_utc: "2026-12-10T06:00:00Z",
+  display_timezone: "Asia/Kolkata",
+  runtime: {
+    python_version: "3.14.4",
+    platform: "Darwin arm64",
+    compute_device: "cpu",
+    cuda_available: false,
+    ffmpeg_available: false,
+    opencv_available: false,
+    torch_available: false,
+    llm_provider: "none",
+  },
+  components: [mockHealth.database, mockHealth.storage],
+  phases: [
+    {
+      phase: 1,
+      name: "Foundation",
+      status: "implemented",
+      summary: "FastAPI backend, PostgreSQL schema, and White/Blue/Black UI.",
+    },
+    {
+      phase: 2,
+      name: "CCTV Ingestion",
+      status: "planned",
+      summary: "Video upload and RTSP ingestion.",
+    },
+  ],
+};
+
+const mockCamera = {
+  id: "11111111-1111-1111-1111-111111111111",
+  camera_code: "CAM-AISLE-01",
+  name: "Aisle 1 North",
+  location: "Supermarket Aisle 1",
+  stream_type: "rtsp",
+  stream_url_masked: "rtsp://***:***@192.168.1.25:554/stream1",
+  status: "disconnected",
+  is_enabled: true,
+  fps_target: 5,
+  resolution_width: null,
+  resolution_height: null,
+  last_heartbeat_at: null,
+  last_error: null,
+  created_at: "2026-12-10T06:00:00Z",
+  updated_at: "2026-12-10T06:00:00Z",
+};
+
+const mockOverview = {
+  total_cameras: 1,
+  connected_cameras: 0,
+  reconnecting_cameras: 0,
+  disconnected_cameras: 1,
+  total_videos: 1,
+  active_tracks: 0,
+  events_requiring_review: 0,
+  unread_notifications: 0,
+  active_rules: 0,
+  registered_models: 0,
+  cameras: [mockCamera],
+  recent_audit_events: [
+    {
+      id: "audit-1",
+      actor_label: "system-operator",
+      action: "camera.created",
+      resource_type: "camera",
+      resource_id: mockCamera.id,
+      created_at: "2026-12-10T06:00:00Z",
+    },
+  ],
+};
+
+const mockVideo = {
+  id: "22222222-2222-2222-2222-222222222222",
+  camera_id: mockCamera.id,
+  original_filename: "aisle_sample.mp4",
+  mime_type: "video/mp4",
+  file_size_bytes: 204800,
+  duration_seconds: 2.0,
+  fps: 6.0,
+  frame_count: 12,
+  width: 320,
+  height: 240,
+  codec: "mp4v",
+  recorded_at: null,
+  status: "ready",
+  error_detail: null,
+  uploaded_at: "2026-12-10T06:00:00Z",
+  stream_url: "/api/v1/videos/22222222-2222-2222-2222-222222222222/stream",
+  thumbnail_url: "/api/v1/videos/22222222-2222-2222-2222-222222222222/thumbnail",
+};
+
+describe("SentinelSight Phase 1 & 2 Dashboard", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/models/health")) {
+          return new Response(
+            JSON.stringify({
+              name: "RT-DETRv2 ResNet-18",
+              provider: "huggingface_transformers",
+              version: "PekingU/rtdetr_v2_r18vd",
+              license_name: "Apache-2.0",
+              device: "cpu",
+              status: "not_loaded",
+              avg_latency_ms: null,
+              detail: "Weights not loaded yet.",
+              supported_classes: ["PERSON", "BAG", "BACKPACK", "PRODUCT"],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/models/pose/health")) {
+          return new Response(
+            JSON.stringify({
+              name: "RTMPose (ONNX)",
+              provider: "onnxruntime",
+              version: "rtmpose-onnx-unconfigured",
+              license_name: "Apache-2.0",
+              device: "cpu",
+              status: "not_loaded",
+              detail: "POSE_MODEL_PATH not configured.",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/models/action/health")) {
+          return new Response(
+            JSON.stringify({
+              name: "VideoMAE Base",
+              provider: "huggingface_transformers",
+              version: "MCG-NJU/videomae-base-finetuned-kinetics",
+              license_name: "CC-BY-NC-4.0",
+              device: "cpu",
+              status: "not_loaded",
+              is_experimental: true,
+              avg_latency_ms: null,
+              detail: "Weights not loaded yet.",
+              supported_actions: ["WALKING", "FALLING"],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/health")) {
+          return new Response(JSON.stringify(mockHealth), { status: 200 });
+        }
+        if (url.endsWith("/system/status")) {
+          return new Response(JSON.stringify(mockSystemStatus), { status: 200 });
+        }
+        if (url.endsWith("/overview")) {
+          return new Response(JSON.stringify(mockOverview), { status: 200 });
+        }
+        if (url.endsWith("/cameras")) {
+          return new Response(JSON.stringify([mockCamera]), { status: 200 });
+        }
+        if (url.includes("/ingestion/status")) {
+          return new Response(
+            JSON.stringify({
+              camera_id: mockCamera.id,
+              camera_code: mockCamera.camera_code,
+              is_running: false,
+              status: "disconnected",
+              frames_ingested: 0,
+              frames_dropped: 0,
+              queue_depth: 0,
+              queue_capacity: 32,
+              reconnect_attempts: 0,
+              actual_fps: 0,
+              last_frame_at_utc: null,
+              last_error: null,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/live-tracking-status")) {
+          return new Response(
+            JSON.stringify({
+              video_id: mockVideo.id,
+              is_playing: true,
+              completed: false,
+              current_sec: 1.0,
+              duration_sec: 2.0,
+              progress_pct: 50,
+              frames_processed: 6,
+              processing_fps: 8.5,
+              people_count: 1,
+              objects_count: 2,
+              people: [
+                {
+                  track_label: "Person #101",
+                  movement: "Moving Right",
+                  distance_px: 35.0,
+                  confidence: 0.91,
+                  points_count: 4,
+                  nearby_objects: [],
+                },
+              ],
+              alerts: [
+                {
+                  category: "possible_item_concealment",
+                  title: "Possible Item / Pocket Concealment",
+                  rule_name: "Possible Item / Pocket Concealment",
+                  track_label: "Person #101",
+                  summary: "Person #101 moved PRODUCT toward pocket area.",
+                  timestamp_sec: 1.0,
+                },
+              ],
+              incidents_saved: 0,
+              error: null,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/videos/") && url.includes("/frames")) {
+          return new Response(
+            JSON.stringify({
+              video_id: mockVideo.id,
+              total_frames: 12,
+              fps: 6.0,
+              duration_seconds: 2.0,
+              frames: [
+                {
+                  frame_index: 0,
+                  timestamp_seconds: 0.0,
+                  image_url: `/api/v1/videos/${mockVideo.id}/frames/0`,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/videos")) {
+          return new Response(JSON.stringify([mockVideo]), { status: 200 });
+        }
+        if (url.includes("/detections")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.includes("/tracks")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/incidents")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/rules")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/notifications")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/system/settings")) {
+          return new Response(
+            JSON.stringify({
+              detector_confidence_threshold: 0.45,
+              target_inference_fps: 5,
+              event_dedup_window_seconds: 60,
+              pre_event_seconds: 3.0,
+              post_event_seconds: 3.0,
+              evidence_retention_days: 30,
+              face_blur_thumbnails: true,
+              auth_required: false,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/auth/status")) {
+          return new Response(
+            JSON.stringify({
+              auth_required: false,
+              has_users: false,
+              current_user: {
+                email: "dev-operator@local",
+                full_name: "Development Operator",
+                role: "admin",
+                is_authenticated: false,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ detail: "Not found" }), { status: 404 });
+      })
+    );
+  });
+
+  it("renders overview metrics and live system health from backend API", async () => {
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: /Surveillance Overview/i })
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText("CAM-AISLE-01")).toBeInTheDocument();
+    });
+    expect(screen.getByText("System Online")).toBeInTheDocument();
+    expect(screen.getByText("camera.created")).toBeInTheDocument();
+  });
+
+  it("navigates to Cameras, Watch & Track, Alerts, Smart Rules, and Settings views cleanly", async () => {
+    render(<App />);
+
+    await screen.findByText("CAM-AISLE-01");
+
+    const camerasNav = screen.getAllByRole("link", { name: /^Cameras$/i })[0];
+    fireEvent.click(camerasNav);
+    expect(
+      screen.getByRole("heading", { name: /Camera Management/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("rtsp://***:***@192.168.1.25:554/stream1")
+    ).toBeInTheDocument();
+
+    const liveNav = screen.getAllByRole("link", { name: /Watch & Track/i })[0];
+    fireEvent.click(liveNav);
+    expect(
+      screen.getByRole("heading", { name: /Watch & Track/i })
+    ).toBeInTheDocument();
+    expect(await screen.findByText("aisle_sample.mp4")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: /People & Movements/i })
+    ).toBeInTheDocument();
+
+    const playLiveBtn = await screen.findByRole("button", {
+      name: /Play Live Tracking/i,
+    });
+    fireEvent.click(playLiveBtn);
+
+    expect(await screen.findByText("Person #101")).toBeInTheDocument();
+    expect(await screen.findByText("Moving Right")).toBeInTheDocument();
+    expect(await screen.findByText(/Live Alert Triggered/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Check for Alerts/i })
+    ).toBeInTheDocument();
+
+    const alertsNav = screen.getAllByRole("link", { name: /^Alerts$/i })[0];
+    fireEvent.click(alertsNav);
+    expect(
+      screen.getByRole("heading", { name: /Alerts & Review/i })
+    ).toBeInTheDocument();
+
+    const rulesNav = screen.getAllByRole("link", { name: /Smart Rules/i })[0];
+    fireEvent.click(rulesNav);
+    expect(
+      screen.getByRole("heading", { name: /Smart Rules & Search/i })
+    ).toBeInTheDocument();
+
+    const settingsNav = screen.getAllByRole("link", { name: /Settings/i })[0];
+    fireEvent.click(settingsNav);
+    expect(
+      screen.getByRole("heading", { name: /^Settings$/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        name: /Detection Sensitivity & Privacy Retention/i,
+      })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /Video Analysis Engine/i })
+    ).toBeInTheDocument();
+  });
+});

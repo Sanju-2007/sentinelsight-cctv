@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo
+coverage/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Media, CCTV Recordings, Evidence & Model Weights
+storage/snapshots/*
+!storage/snapshots/.gitkeep
+storage/clips/*
+!storage/clips/.gitkeep
+storage/uploads/*
+!storage/uploads/.gitkeep
+training/checkpoints/*
+!training/checkpoints/.gitkeep
+training/datasets/*
+!training/datasets/.gitkeep
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.log

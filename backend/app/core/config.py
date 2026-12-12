@@ -1,0 +1,111 @@
+"""Application settings loaded from environment variables."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Resolve repository root (two levels above backend/app/core/config.py -> backend -> repo root)
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class Settings(BaseSettings):
+    """Typed configuration for the CCTV surveillance backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    APP_NAME: str = "SentinelSight AI CCTV Platform"
+    APP_ENV: str = "development"
+    APP_VERSION: str = "0.1.0"
+    DEBUG: bool = True
+    DISPLAY_TIMEZONE: str = "Asia/Kolkata"
+
+    BACKEND_HOST: str = "127.0.0.1"
+    BACKEND_PORT: int = 8000
+    CORS_ORIGINS: List[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
+
+    SECRET_KEY: str = "change-this-development-secret-key-before-deployment"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    AUTH_REQUIRED: bool = False
+
+    DATABASE_URL: str = "postgresql+asyncpg://sanju@127.0.0.1:5432/cctv_surveillance"
+    DATABASE_SYNC_URL: str = "postgresql+psycopg://sanju@127.0.0.1:5432/cctv_surveillance"
+    TEST_DATABASE_URL: str = (
+        "postgresql+asyncpg://sanju@127.0.0.1:5432/cctv_surveillance_test"
+    )
+
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+
+    STORAGE_ROOT: str = str(REPO_ROOT / "storage")
+    SNAPSHOT_DIR: str = str(REPO_ROOT / "storage" / "snapshots")
+    CLIP_DIR: str = str(REPO_ROOT / "storage" / "clips")
+    UPLOAD_DIR: str = str(REPO_ROOT / "storage" / "uploads")
+    EVIDENCE_RETENTION_DAYS: int = 30
+    MAX_UPLOAD_SIZE_MB: int = 500
+    ALLOWED_VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+    COMPUTE_DEVICE: str = "cpu"
+    TARGET_INFERENCE_FPS: int = 5
+    FRAME_QUEUE_MAX_SIZE: int = 32
+    RTSP_RECONNECT_MAX_DELAY_SEC: int = 15
+
+    DETECTOR_PROVIDER: str = "rtdetrv2"
+    DETECTOR_MODEL_ID: str = "PekingU/rtdetr_v2_r18vd"
+    DETECTOR_CONFIDENCE_THRESHOLD: float = 0.45
+    DETECTOR_CUSTOM_CLASSES_PATH: str = ""
+    DETECTOR_AUTO_LOAD: bool = False
+
+    TRACKER_PROVIDER: str = "bytetrack"
+    TRACKER_HIGH_THRESH: float = 0.50
+    TRACKER_LOW_THRESH: float = 0.15
+    TRACKER_NEW_THRESH: float = 0.55
+    TRACKER_MATCH_THRESH: float = 0.25
+    TRACKER_BUFFER_FRAMES: int = 15
+    TRACKER_CROSS_CAMERA_MATCHING: bool = False
+
+    POSE_PROVIDER: str = "rtmpose_onnx"
+    POSE_MODEL_PATH: str = ""
+    POSE_KEYPOINT_CONF_THRESHOLD: float = 0.35
+
+    ACTION_PROVIDER: str = "videomae"
+    ACTION_MODEL_ID: str = "MCG-NJU/videomae-base-finetuned-kinetics"
+    ACTION_MODEL_FINE_TUNED: bool = False
+    ACTION_CLIP_FRAMES: int = 16
+    ACTION_CONFIDENCE_THRESHOLD: float = 0.25
+
+    EVENT_DEDUP_WINDOW_SECONDS: int = 60
+    PRE_EVENT_SECONDS: float = 3.0
+    POST_EVENT_SECONDS: float = 3.0
+    FACE_BLUR_THUMBNAILS: bool = True
+
+    LLM_PROVIDER: str = "none"
+    LLM_BASE_URL: str = ""
+    LLM_API_KEY: str = ""
+    LLM_MODEL_NAME: str = "Qwen/Qwen3-8B"
+
+    def ensure_storage_dirs(self) -> None:
+        """Create local development storage directories if missing."""
+        for raw_path in (
+            self.STORAGE_ROOT,
+            self.SNAPSHOT_DIR,
+            self.CLIP_DIR,
+            self.UPLOAD_DIR,
+        ):
+            path = Path(raw_path)
+            if not path.is_absolute():
+                path = REPO_ROOT / path
+            path.mkdir(parents=True, exist_ok=True)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings instance."""
+    return Settings()

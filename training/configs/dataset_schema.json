@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "annotation_format": "CVAT 1.1 video/frame XML or COCO JSON + temporal clip manifest",
+  "object_classes": [
+    "PERSON",
+    "BAG",
+    "BACKPACK",
+    "PRODUCT",
+    "SHELF",
+    "BOX",
+    "DOOR",
+    "CHECKOUT_COUNTER"
+  ],
+  "action_classes": [
+    "WALKING",
+    "PICKING_UP_ITEM",
+    "PUTTING_ITEM_BACK",
+    "SHELF_INTERACTION",
+    "MOVING_ITEM_TOWARDS_BAG",
+    "ENTERING_RESTRICTED_ZONE",
+    "LEAVING_OBJECT",
+    "FALLING",
+    "PHYSICAL_ALTERCATION"
+  ],
+  "normal_activity_classes": [
+    "WALKING",
+    "PICKING_UP_ITEM",
+    "PUTTING_ITEM_BACK",
+    "SHELF_INTERACTION"
+  ],
+  "unusual_activity_classes": [
+    "MOVING_ITEM_TOWARDS_BAG",
+    "ENTERING_RESTRICTED_ZONE",
+    "LEAVING_OBJECT",
+    "FALLING",
+    "PHYSICAL_ALTERCATION"
+  ],
+  "collection_policy": {
+    "consent_required": true,
+    "keep_action_labels_separate_from_theft_conclusions": true,
+    "minimum_normal_to_unusual_ratio": 3.0
+  }
+}

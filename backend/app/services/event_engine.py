@@ -1,0 +1,521 @@
+"""Temporal event-processing engine: rules, schedules, deduplication, and incident creation (Phase 6)."""
+
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+import sys
+import uuid
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import REPO_ROOT, get_settings
+from app.database.base import utc_now
+from app.models import (
+    AuditLog,
+    CameraZone,
+    Event,
+    EventObservation,
+    EvidenceAsset,
+    MonitoringRule,
+    Track,
+    UploadedVideo,
+)
+from app.services.detection_service import detection_manager, run_video_frames_inference
+from app.services.evidence_service import (
+    compute_retention_deadline,
+    extract_event_clip_from_video,
+    save_event_snapshot_from_video,
+)
+from app.services.notification_service import create_and_broadcast_notification
+from app.services.tracking_service import create_tracker_instance
+from app.services.video_service import get_video_or_404
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from ai.event_detection.state_machine import (  # noqa: E402
+    FrameObjectInput,
+    FrameTrackInput,
+    ObservableActivityOutput,
+    TemporalActivityStateMachine,
+    ZoneDef,
+)
+
+# Maps observable activity labels -> non-accusatory candidate incident categories
+ACTIVITY_TO_INCIDENT_CATEGORY: dict[str, tuple[str, str]] = {
+    "ENTERING_RESTRICTED_ZONE": ("zone_entry", "possible_restricted_area_entry"),
+    "MOVING_ITEM_TOWARDS_BAG": ("possible_item_concealment", "possible_item_concealment"),
+    "LEAVING_OBJECT": ("unattended_object", "unattended_object_detected"),
+    "FALLING": ("person_fall", "possible_person_fall"),
+    "SHELF_INTERACTION": ("unusual_shelf_interaction", "unusual_shelf_interaction"),
+    "ZONE_DWELL": ("zone_dwell", "zone_dwell"),
+}
+
+
+def is_timestamp_in_schedule(ts_utc: datetime, schedule: dict | None) -> bool:
+    """Check whether a UTC timestamp falls inside a rule's configured local schedule."""
+    if not schedule:
+        return True
+    start_str = schedule.get("start")
+    end_str = schedule.get("end")
+    if not start_str or not end_str:
+        return True
+
+    tz_name = str(schedule.get("timezone", "Asia/Kolkata"))
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+
+    local_t = ts_utc.astimezone(tz).time()
+    sh, sm = [int(x) for x in start_str.split(":")]
+    eh, em = [int(x) for x in end_str.split(":")]
+    start_t = time(sh, sm)
+    end_t = time(eh, em)
+
+    if start_t <= end_t:
+        return start_t <= local_t <= end_t
+    # Overnight window (e.g., 22:00 -> 06:00)
+    return local_t >= start_t or local_t <= end_t
+
+
+_SUSPICIOUS_ELIGIBLE_TYPES = frozenset(
+    {
+        "possible_item_concealment",
+        "zone_entry",
+        "unattended_object",
+        "person_fall",
+        "zone_dwell",
+    }
+)
+
+
+def candidate_rule_event_types(rule_event_type: str) -> list[str]:
+    """Return ordered active rule event_types that match an observed event type."""
+    candidates = [rule_event_type]
+    if rule_event_type == "unusual_shelf_interaction":
+        candidates.append("zone_dwell")
+    elif rule_event_type in _SUSPICIOUS_ELIGIBLE_TYPES:
+        candidates.append("suspicious_activity")
+    return candidates
+
+
+def select_matching_active_rule(
+    rules: list,
+    rule_event_type: str,
+    camera_id: uuid.UUID | None,
+    zone_id: uuid.UUID | None,
+    event_ts: datetime,
+):
+    """Select highest-priority matching rule (exact match first, then catch-all)."""
+    allowed = set(candidate_rule_event_types(rule_event_type))
+    filtered = [r for r in rules if r.event_type in allowed]
+    filtered.sort(key=lambda r: (0 if r.event_type == rule_event_type else 1))
+    for rule in filtered:
+        if rule.camera_id is not None and rule.camera_id != camera_id:
+            continue
+        if rule.zone_id is not None and rule.zone_id != zone_id:
+            continue
+        if not is_timestamp_in_schedule(event_ts, rule.schedule):
+            continue
+        return rule
+    return None
+
+
+async def _find_matching_active_rule(
+    db: AsyncSession,
+    rule_event_type: str,
+    camera_id: uuid.UUID | None,
+    zone_id: uuid.UUID | None,
+    event_ts: datetime,
+) -> tuple[MonitoringRule | None, bool]:
+    """Find matching active rule (exact type first, then catch-all suspicious_activity)."""
+    candidate_types = candidate_rule_event_types(rule_event_type)
+    res = await db.execute(
+        select(MonitoringRule).where(
+            MonitoringRule.status == "active",
+            MonitoringRule.event_type.in_(candidate_types),
+        )
+    )
+    matched = select_matching_active_rule(
+        list(res.scalars().all()),
+        rule_event_type=rule_event_type,
+        camera_id=camera_id,
+        zone_id=zone_id,
+        event_ts=event_ts,
+    )
+    return matched, False
+
+
+async def _is_duplicate_incident(
+    db: AsyncSession,
+    event_category: str,
+    camera_id: uuid.UUID | None,
+    video_id: uuid.UUID | None,
+    track_label: str | None,
+    event_ts: datetime,
+    dedup_seconds: int,
+) -> bool:
+    """Prevent duplicate incident alerts within the cooldown window."""
+    window_start = event_ts - timedelta(seconds=dedup_seconds)
+    window_end = event_ts + timedelta(seconds=dedup_seconds)
+    stmt = select(Event).where(
+        Event.event_category == event_category,
+        Event.started_at >= window_start,
+        Event.started_at <= window_end,
+        Event.state != "cancelled",
+    )
+    if video_id is not None:
+        stmt = stmt.where(Event.video_id == video_id)
+    elif camera_id is not None:
+        stmt = stmt.where(Event.camera_id == camera_id)
+
+    if track_label is not None:
+        stmt = stmt.join(Track, Event.track_id == Track.id).where(
+            Track.local_track_label == track_label
+        )
+
+    res = await db.execute(stmt.limit(1))
+    return res.scalar_one_or_none() is not None
+
+
+async def process_video_for_incidents(
+    db: AsyncSession,
+    video_id: uuid.UUID,
+    sample_count: int = 12,
+    run_action_model: bool = False,
+) -> tuple[int, int, int, int, list[Event]]:
+    """Run Phase 3-6 pipeline on a video and persist candidate incidents & evidence."""
+    import asyncio
+
+    if not detection_manager.is_ready():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Object detector is not loaded. "
+                "Initialize weights via POST /api/v1/models/detector/load first."
+            ),
+        )
+
+    video: UploadedVideo = await get_video_or_404(db, video_id)
+    total = max(video.frame_count or 1, 1)
+    count = min(max(sample_count, 2), total, 48)
+    indices = (
+        [0]
+        if total == 1
+        else sorted({round(i * ((total - 1) / (count - 1))) for i in range(count)})
+    )
+
+    inferred, _ = await asyncio.to_thread(
+        run_video_frames_inference,
+        Path(video.storage_path),
+        indices,
+        None,
+    )
+    return await evaluate_frame_batches_for_incidents(
+        db=db,
+        video=video,
+        inferred=inferred,
+        run_action_model=run_action_model,
+    )
+
+
+async def evaluate_frame_batches_for_incidents(
+    db: AsyncSession,
+    video: UploadedVideo,
+    inferred: list[tuple[int, float, list]],
+    existing_track_rows: dict[str, Track] | None = None,
+    run_action_model: bool = False,
+) -> tuple[int, int, int, int, list[Event]]:
+    """Evaluate pre-inferred video frames against state machine + active NLP rules and persist incidents."""
+    import asyncio
+
+    settings = get_settings()
+    if not inferred:
+        return 0, len(existing_track_rows or {}), 0, 0, []
+
+    indices = [f_idx for f_idx, _, _ in inferred]
+
+    zone_map: dict[str, CameraZone] = {}
+    zones: list[ZoneDef] = []
+    if video.camera_id is not None:
+        z_res = await db.execute(
+            select(CameraZone).where(
+                CameraZone.camera_id == video.camera_id,
+                CameraZone.is_active.is_(True),
+            )
+        )
+        for z in z_res.scalars().all():
+            zone_map[z.zone_key] = z
+            zones.append(
+                ZoneDef(
+                    zone_key=z.zone_key,
+                    name=z.name,
+                    zone_type=z.zone_type,
+                    polygon_points=z.polygon_points,
+                    is_restricted=z.is_restricted,
+                )
+            )
+
+    tracker = create_tracker_instance()
+    sm = TemporalActivityStateMachine(
+        frame_width=video.width or 640,
+        frame_height=video.height or 480,
+        action_model_fine_tuned=settings.ACTION_MODEL_FINE_TUNED,
+        min_unattended_frames=3,
+    )
+
+    base_ts = video.recorded_at or video.uploaded_at or utc_now()
+    if base_ts.tzinfo is None:
+        base_ts = base_ts.replace(tzinfo=timezone.utc)
+
+    track_last_box: dict[str, tuple[int, tuple[float, float, float, float], list[float]]] = {}
+    track_meta: dict[str, dict] = {}
+
+    for frame_idx, offset_sec, boxes in inferred:
+        frame_ts = base_ts + timedelta(seconds=offset_sec)
+        tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
+        t_inputs = []
+        for t in tracked:
+            t_inputs.append(
+                FrameTrackInput(t.local_track_label, t.bbox_xyxy, t.confidence)
+            )
+            entry = track_meta.setdefault(
+                t.local_track_label,
+                {
+                    "first_seen": frame_ts,
+                    "last_seen": frame_ts,
+                    "points": [],
+                    "confs": [],
+                    "interruptions": 0,
+                },
+            )
+            entry["last_seen"] = frame_ts
+            entry["points"].append(
+                {
+                    "frame_index": frame_idx,
+                    "timestamp_sec": round(offset_sec, 3),
+                    "cx": t.center_xy[0],
+                    "cy": t.center_xy[1],
+                    "bbox": list(t.bbox_xyxy),
+                }
+            )
+            entry["confs"].append(t.confidence)
+            entry["interruptions"] = max(entry["interruptions"], t.interruption_count)
+            track_last_box[t.local_track_label] = (
+                frame_idx,
+                t.bbox_xyxy,
+                entry["confs"],
+            )
+
+        o_inputs = [
+            FrameObjectInput(b.class_name, b.bbox_xyxy, b.confidence)
+            for b in boxes
+            if b.class_name != "PERSON"
+        ]
+        sm.process_frame(offset_sec, t_inputs, o_inputs, zones)
+
+    # Persist Track records for incident linking unless supplied by live stream pass
+    track_rows: dict[str, Track] = dict(existing_track_rows or {})
+    if not track_rows:
+        for label, meta in track_meta.items():
+            row = Track(
+                camera_id=video.camera_id,
+                video_id=video.id,
+                local_track_label=label,
+                first_seen_at=meta["first_seen"],
+                last_seen_at=meta["last_seen"],
+                trajectory_points=meta["points"],
+                confidence_avg=round(sum(meta["confs"]) / len(meta["confs"]), 4),
+                interruption_count=meta["interruptions"],
+                is_active=False,
+            )
+            db.add(row)
+            track_rows[label] = row
+        await db.flush()
+
+    activities: list[ObservableActivityOutput] = sm.summarize()
+    created_events: list[Event] = []
+    deduplicated_count = 0
+    detector_version = detection_manager.health().version
+
+    for act in activities:
+        mapping = ACTIVITY_TO_INCIDENT_CATEGORY.get(act.activity_label)
+        if mapping is None:
+            continue
+        rule_event_type, incident_category = mapping
+
+        matched_zone = zone_map.get(act.zone_key) if act.zone_key else None
+        event_start_ts = base_ts + timedelta(seconds=act.start_sec)
+        event_end_ts = base_ts + timedelta(seconds=act.end_sec)
+
+        matched_rule, _ = await _find_matching_active_rule(
+            db,
+            rule_event_type=rule_event_type,
+            camera_id=video.camera_id,
+            zone_id=matched_zone.id if matched_zone else None,
+            event_ts=event_start_ts,
+        )
+        # Routine activities only escalate to alerts if explicitly matched by an active Smart Rule
+        if act.is_normal and matched_rule is None:
+            continue
+
+        trk_row = track_rows.get(act.track_label) if act.track_label else None
+        is_dup = await _is_duplicate_incident(
+            db,
+            event_category=incident_category,
+            camera_id=video.camera_id,
+            video_id=video.id,
+            track_label=act.track_label,
+            event_ts=event_start_ts,
+            dedup_seconds=settings.EVENT_DEDUP_WINDOW_SECONDS,
+        )
+        if is_dup:
+            deduplicated_count += 1
+            continue
+
+        event_id = uuid.uuid4()
+        incident_code = f"INC-{event_start_ts.strftime('%Y%m%d')}-{str(event_id)[:6].upper()}"
+
+        conf_breakdown: dict = {}
+        if act.track_label and act.track_label in track_last_box:
+            _, _, confs = track_last_box[act.track_label]
+            conf_breakdown["person_detector_avg"] = round(sum(confs) / len(confs), 4)
+        if act.confidence is not None:
+            conf_breakdown["action_model_confidence"] = act.confidence
+        conf_breakdown["experimental"] = act.is_experimental
+
+        uncertainty = act.uncertainty_notes
+        if act.is_experimental:
+            uncertainty = (
+                f"{uncertainty} (Category '{incident_category}' uses experimental/untrained action cues; "
+                "requires authorized human review.)"
+            )
+
+        rule_note = (
+            f"Triggered by rule '{matched_rule.rule_name}'. "
+            if matched_rule is not None
+            else ""
+        )
+        ev = Event(
+            id=event_id,
+            incident_code=incident_code,
+            event_category=incident_category,
+            camera_id=video.camera_id,
+            video_id=video.id,
+            track_id=trk_row.id if trk_row else None,
+            rule_id=matched_rule.id if matched_rule else None,
+            rule_version=matched_rule.rule_version if matched_rule else 1,
+            model_version=detector_version,
+            state="candidate",
+            review_status="pending_review",
+            verification_status="checkout_verification_unavailable",
+            uncertainty_notes=uncertainty,
+            evidence_summary=f"{rule_note}{act.evidence_summary}",
+            confidence_breakdown=conf_breakdown,
+            started_at=event_start_ts,
+            ended_at=event_end_ts,
+        )
+        db.add(ev)
+        await db.flush()
+
+        for stage in act.supporting_stages:
+            db.add(
+                EventObservation(
+                    event_id=ev.id,
+                    observation_type="temporal_state",
+                    label=stage,
+                    confidence=conf_breakdown.get("person_detector_avg"),
+                    observed_at=event_start_ts,
+                    payload={"activity": act.activity_label, "zone_key": act.zone_key},
+                )
+            )
+
+        # Capture visual evidence (face-blurred snapshot + pre/post MP4 clip)
+        snap_frame_idx = indices[0]
+        snap_bbox = None
+        if act.track_label and act.track_label in track_last_box:
+            snap_frame_idx, snap_bbox, _ = track_last_box[act.track_label]
+
+        snap_path, face_blurred = await asyncio.to_thread(
+            save_event_snapshot_from_video,
+            Path(video.storage_path),
+            snap_frame_idx,
+            ev.id,
+            settings,
+            snap_bbox,
+            act.track_label,
+        )
+        retention_until = compute_retention_deadline(settings)
+        db.add(
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="snapshot",
+                storage_uri=str(snap_path),
+                mime_type="image/jpeg",
+                face_blurred=face_blurred,
+                retention_until=retention_until,
+            )
+        )
+
+        clip_path, clip_dur = await asyncio.to_thread(
+            extract_event_clip_from_video,
+            Path(video.storage_path),
+            act.start_sec,
+            act.end_sec,
+            ev.id,
+            settings,
+        )
+        db.add(
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="full_clip",
+                storage_uri=str(clip_path),
+                mime_type="video/mp4",
+                face_blurred=False,
+                duration_seconds=clip_dur,
+                retention_until=retention_until,
+            )
+        )
+
+        if matched_rule is None or matched_rule.notification_enabled:
+            notif_title = (
+                f"Alert ({matched_rule.rule_name}): {incident_category.replace('_', ' ').title()}"
+                if matched_rule is not None
+                else f"Review Required: {incident_category.replace('_', ' ').title()}"
+            )
+            await create_and_broadcast_notification(
+                db=db,
+                event_id=ev.id,
+                title=notif_title,
+                message=f"{rule_note}{act.evidence_summary}",
+                severity="review_required",
+            )
+        created_events.append(ev)
+
+    db.add(
+        AuditLog(
+            actor_label="event-engine",
+            action="video.incidents_evaluated",
+            resource_type="video",
+            resource_id=str(video.id),
+            details={
+                "incidents_created": len(created_events),
+                "incidents_deduplicated": deduplicated_count,
+                "action_model_requested": run_action_model,
+            },
+        )
+    )
+    await db.commit()
+    for ev in created_events:
+        await db.refresh(ev)
+
+    return (
+        len(inferred),
+        len(track_rows),
+        len(created_events),
+        deduplicated_count,
+        created_events,
+    )

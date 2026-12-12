@@ -1,0 +1,12 @@
+{
+  "experiment_name": "videomae_store_actions_v1",
+  "seed": 42,
+  "base_model_id": "MCG-NJU/videomae-base-finetuned-kinetics",
+  "num_frames": 16,
+  "epochs": 5,
+  "batch_size": 4,
+  "learning_rate": 5e-5,
+  "weight_decay": 0.01,
+  "output_dir": "training/checkpoints/videomae_store_v1",
+  "device": "cpu"
+}
