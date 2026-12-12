@@ -2,7 +2,8 @@
 
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
+import logging
 import threading
 import time
 from uuid import UUID
@@ -19,6 +20,8 @@ from app.schemas.camera import (
 )
 from app.services.detection_service import detection_manager, draw_detections_on_frame
 from app.services.tracking_service import create_tracker_instance, draw_tracks_on_frame
+
+logger = logging.getLogger("sentinelsight.ingestion")
 
 
 @dataclass(frozen=True)
@@ -279,7 +282,12 @@ class CameraIngestionWorker:
                                     render_frame = draw_detections_on_frame(
                                         frame, detected_boxes
                                     )
-                            except Exception:
+                            except Exception as exc:
+                                logger.warning(
+                                    "Detection/tracking failed on camera %s frame: %s",
+                                    self.camera_code,
+                                    exc,
+                                )
                                 detected_boxes = []
                                 tracked_people = []
                         self.last_detections_count = len(detected_boxes)
@@ -292,7 +300,7 @@ class CameraIngestionWorker:
                             last_emit_time = now_mono
                             self.frames_ingested += 1
                             pts_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
-                            now_utc = datetime.now(timezone.utc)
+                            now_utc = datetime.now(UTC)
                             self.last_frame_at_utc = now_utc
 
                             self._fps_window_count += 1

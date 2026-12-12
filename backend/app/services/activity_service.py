@@ -17,7 +17,12 @@ from app.providers.action_models import (
     ActionRecognitionProvider,
     VideoMAEActionProvider,
 )
-from app.providers.pose import PoseEstimatorProvider, PoseHealth, RTMPoseOnnxProvider
+from app.providers.pose import (
+    PoseEstimatorProvider,
+    PoseHealth,
+    RTMPoseOnnxProvider,
+    wrist_near_hip_or_pocket,
+)
 from app.schemas.activity import (
     CameraZoneCreate,
     ObservableActivityItem,
@@ -81,6 +86,19 @@ class ActivityModelManager:
 
     def predict_clip(self, frames_bgr, top_k: int = 3):
         return self._action.predict_clip(frames_bgr, top_k=top_k)
+
+    def estimate_pose(self, frame_bgr, person_bbox_xyxy):
+        return self._pose.estimate(frame_bgr, person_bbox_xyxy)
+
+    def estimate_wrist_hip_flags(self, frame_bgr, tracked_people) -> dict[str, bool]:
+        """Run active pose estimator per tracked person and return wrist-near-hip flags."""
+        if not self.is_pose_ready():
+            return {}
+        flags: dict[str, bool] = {}
+        for trk in tracked_people:
+            pose = self._pose.estimate(frame_bgr, trk.bbox_xyxy)
+            flags[trk.local_track_label] = wrist_near_hip_or_pocket(pose, trk.bbox_xyxy)
+        return flags
 
 
 activity_manager = ActivityModelManager()
@@ -318,9 +336,25 @@ async def analyze_video_activities(
         action_model_fine_tuned=settings.ACTION_MODEL_FINE_TUNED,
     )
 
+    frames_for_models: list = []
+    pose_ready = activity_manager.is_pose_ready()
+    if pose_ready or (run_action_model and activity_manager.is_action_ready()):
+        frames_for_models = await asyncio.to_thread(
+            _extract_bgr_frames, Path(video.storage_path), indices
+        )
+
     seen_tracks: set[str] = set()
-    for _frame_idx, offset_sec, boxes in inferred:
+    for pos_idx, (_frame_idx, offset_sec, boxes) in enumerate(inferred):
         tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
+        wrist_flags = (
+            await asyncio.to_thread(
+                activity_manager.estimate_wrist_hip_flags,
+                frames_for_models[pos_idx],
+                tracked,
+            )
+            if pose_ready and pos_idx < len(frames_for_models)
+            else {}
+        )
         track_inputs = []
         for t in tracked:
             seen_tracks.add(t.local_track_label)
@@ -329,6 +363,7 @@ async def analyze_video_activities(
                     local_track_label=t.local_track_label,
                     bbox_xyxy=t.bbox_xyxy,
                     confidence=t.confidence,
+                    pose_wrist_near_hip=wrist_flags.get(t.local_track_label, False),
                 )
             )
         object_inputs = [
@@ -348,11 +383,10 @@ async def analyze_video_activities(
         )
 
     action_preds_dicts: list[dict] = []
-    if run_action_model and activity_manager.is_action_ready():
-        frames = await asyncio.to_thread(
-            _extract_bgr_frames, Path(video.storage_path), indices
+    if run_action_model and activity_manager.is_action_ready() and frames_for_models:
+        preds = await asyncio.to_thread(
+            activity_manager.predict_clip, frames_for_models, 3
         )
-        preds = await asyncio.to_thread(activity_manager.predict_clip, frames, 3)
         action_preds_dicts = [
             {
                 "action_label": p.action_label,

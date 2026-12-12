@@ -1,11 +1,12 @@
 """Authentication, initial admin bootstrap, and RBAC user management endpoints (Phase 8)."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.auth import (
+    SESSION_COOKIE_NAME,
     AuthenticatedActor,
     create_access_token,
     get_optional_actor,
@@ -27,6 +28,19 @@ from app.schemas.auth import (
 from app.services.system_service import ensure_default_roles
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=settings.APP_ENV.lower() in {"production", "prod", "staging"},
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
 
 
 def _to_user_out(user: User) -> UserOut:
@@ -63,6 +77,7 @@ async def auth_status(
 @router.post("/bootstrap", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
 async def bootstrap_admin(
     payload: AuthBootstrapRequest,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> AuthTokenResponse:
     """Create the initial admin account when zero users exist."""
@@ -104,12 +119,14 @@ async def bootstrap_admin(
     )
     loaded = res.scalar_one()
     token = create_access_token(loaded.id, loaded.email, loaded.role.name)
+    _set_session_cookie(response, token)
     return AuthTokenResponse(access_token=token, user=_to_user_out(loaded))
 
 
 @router.post("/login", response_model=AuthTokenResponse)
 async def login(
     payload: AuthLoginRequest,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> AuthTokenResponse:
     """Authenticate with email and password and receive a bearer JWT."""
@@ -142,7 +159,14 @@ async def login(
         )
     )
     await db.commit()
+    _set_session_cookie(response, token)
     return AuthTokenResponse(access_token=token, user=_to_user_out(user))
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(response: Response) -> None:
+    """Clear HttpOnly session cookie."""
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
 
 
 @router.get("/me", response_model=dict)

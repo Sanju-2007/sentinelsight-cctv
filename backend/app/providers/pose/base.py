@@ -19,6 +19,35 @@ class PoseKeypoints:
     right_wrist_xy: tuple[float, float] | None
     torso_aspect_ratio: float | None
     model_version: str
+    left_hip_xy: tuple[float, float] | None = None
+    right_hip_xy: tuple[float, float] | None = None
+
+
+def wrist_near_hip_or_pocket(
+    pose: PoseKeypoints, person_bbox: tuple[float, float, float, float]
+) -> bool:
+    """Return True if a confident wrist keypoint is close to hip or lower-torso pocket band."""
+    pw = max(1.0, person_bbox[2] - person_bbox[0])
+    ph = max(1.0, person_bbox[3] - person_bbox[1])
+    thresh = 0.24 * max(pw, ph)
+
+    wrists = [w for w in (pose.left_wrist_xy, pose.right_wrist_xy) if w is not None]
+    if not wrists:
+        return False
+    hips = [h for h in (pose.left_hip_xy, pose.right_hip_xy) if h is not None]
+    if hips:
+        return any(
+            ((wx - hx) ** 2 + (wy - hy) ** 2) ** 0.5 <= thresh
+            for wx, wy in wrists
+            for hx, hy in hips
+        )
+    # Fall back to normalized hip height band (48%..72% down person bbox) when hips are occluded
+    hip_y_min = person_bbox[1] + 0.48 * ph
+    hip_y_max = person_bbox[1] + 0.72 * ph
+    return any(
+        person_bbox[0] <= wx <= person_bbox[2] and hip_y_min <= wy <= hip_y_max
+        for wx, wy in wrists
+    )
 
 
 @dataclass(frozen=True)

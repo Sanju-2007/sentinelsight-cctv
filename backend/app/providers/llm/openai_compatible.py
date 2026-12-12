@@ -1,7 +1,8 @@
 """OpenAI-compatible LLM provider (Qwen3 / vLLM / Ollama) + deterministic fallback parser."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, tzinfo, UTC
 import json
+import logging
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -9,6 +10,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.providers.llm.base import LLMUnavailableError
+
+logger = logging.getLogger("sentinelsight.llm")
 
 RULE_SYSTEM_PROMPT = (
     "You are a surveillance rule parser. Convert the user's request into a single JSON object "
@@ -144,15 +147,15 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
             break
 
     watched_objects: list[str] = []
+    # Match concrete object classes only; generic nouns ('item', 'object') stay unconstrained
     object_aliases = {
         "bag": "BAG",
+        "handbag": "BAG",
         "backpack": "BACKPACK",
         "bottle": "BOTTLE",
         "box": "BOX",
         "product": "PRODUCT",
         "phone": "PRODUCT",
-        "item": "PRODUCT",
-        "object": "PRODUCT",
     }
     for word, canonical in object_aliases.items():
         if re.search(rf"\b{word}\b", low) and canonical not in watched_objects:
@@ -218,10 +221,12 @@ def deterministic_parse_search(query: str, context: dict[str, Any]) -> dict[str,
     """Deterministic safe fallback parser for natural-language PostgreSQL searches."""
     low = query.lower()
     tz_name = str(context.get("timezone") or "Asia/Kolkata")
+    tz: tzinfo
     try:
         tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = timezone.utc
+    except Exception as exc:
+        logger.warning("Invalid search timezone '%s', falling back to UTC: %s", tz_name, exc)
+        tz = UTC
 
     event_category: str | None = None
     if any(w in low for w in ("conceal", "pocket", "bag", "put it in", "takes an object")):
@@ -276,8 +281,8 @@ def deterministic_parse_search(query: str, context: dict[str, Any]) -> dict[str,
         eh, em = [int(x) for x in end_hm.split(":")]
         s_dt = datetime(base_date.year, base_date.month, base_date.day, sh, sm, tzinfo=tz)
         e_dt = datetime(base_date.year, base_date.month, base_date.day, eh, em, 59, tzinfo=tz)
-        start_time_utc = s_dt.astimezone(timezone.utc).isoformat()
-        end_time_utc = e_dt.astimezone(timezone.utc).isoformat()
+        start_time_utc = s_dt.astimezone(UTC).isoformat()
+        end_time_utc = e_dt.astimezone(UTC).isoformat()
 
     return {
         "event_category": event_category,

@@ -2,13 +2,13 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repository root (two levels above backend/app/core/config.py -> backend -> repo root)
 REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DEV_SECRET_KEY = "change-this-development-secret-key-before-deployment"
 
 
 class Settings(BaseSettings):
@@ -28,13 +28,34 @@ class Settings(BaseSettings):
 
     BACKEND_HOST: str = "127.0.0.1"
     BACKEND_PORT: int = 8000
-    CORS_ORIGINS: List[str] = Field(
+    CORS_ORIGINS: list[str] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
 
-    SECRET_KEY: str = "change-this-development-secret-key-before-deployment"
+    SECRET_KEY: str = DEFAULT_DEV_SECRET_KEY
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     AUTH_REQUIRED: bool = False
+
+    @model_validator(mode="after")
+    def validate_security_defaults(self) -> "Settings":
+        """Refuse insecure defaults when APP_ENV is staging or production."""
+        if self.APP_ENV.lower() in {"production", "prod", "staging"}:
+            if (
+                self.SECRET_KEY == DEFAULT_DEV_SECRET_KEY
+                or len(self.SECRET_KEY.strip()) < 32
+            ):
+                raise ValueError(
+                    "Production/staging deployments require a strong SECRET_KEY (>= 32 chars)."
+                )
+            if not self.AUTH_REQUIRED:
+                raise ValueError(
+                    "Production/staging deployments require AUTH_REQUIRED=true."
+                )
+            if self.DEBUG:
+                raise ValueError(
+                    "Production/staging deployments must set DEBUG=false."
+                )
+        return self
 
     DATABASE_URL: str = "postgresql+asyncpg://sanju@127.0.0.1:5432/cctv_surveillance"
     DATABASE_SYNC_URL: str = "postgresql+psycopg://sanju@127.0.0.1:5432/cctv_surveillance"
@@ -45,6 +66,11 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
 
     STORAGE_ROOT: str = str(REPO_ROOT / "storage")
+    STORAGE_BACKEND: str = "local"  # local | minio
+    MINIO_ENDPOINT: str = ""
+    MINIO_ACCESS_KEY: str = ""
+    MINIO_SECRET_KEY: str = ""
+    MINIO_BUCKET: str = "sentinelsight-evidence"
     SNAPSHOT_DIR: str = str(REPO_ROOT / "storage" / "snapshots")
     CLIP_DIR: str = str(REPO_ROOT / "storage" / "clips")
     UPLOAD_DIR: str = str(REPO_ROOT / "storage" / "uploads")

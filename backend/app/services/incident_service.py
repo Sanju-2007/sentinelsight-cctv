@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.models import AuditLog, Camera, Event, EvidenceAsset, IncidentReview, Track
 from app.schemas.incident import (
     EvidenceAssetOut,
@@ -138,6 +139,7 @@ async def review_incident(
     incident_id: UUID,
     action: str,
     notes: str | None = None,
+    actor: AuthenticatedActor | None = None,
 ) -> IncidentDetailOut:
     """Record an authorized human reviewer decision on an incident."""
     res = await db.execute(select(Event).where(Event.id == incident_id))
@@ -150,10 +152,17 @@ async def review_incident(
 
     ev.review_status = action
     ev.state = "open" if action in ("escalated", "needs_investigation") else "closed"
-    db.add(IncidentReview(event_id=ev.id, action=action, notes=notes))
+    db.add(
+        IncidentReview(
+            event_id=ev.id,
+            reviewer_id=actor.user_id if actor else None,
+            action=action,
+            notes=notes,
+        )
+    )
     db.add(
         AuditLog(
-            actor_label="authorized-reviewer",
+            **audit_actor_fields(actor),
             action=f"incident.{action}",
             resource_type="event",
             resource_id=str(ev.id),
@@ -165,7 +174,10 @@ async def review_incident(
 
 
 async def dismiss_incident(
-    db: AsyncSession, incident_id: UUID, notes: str | None = None
+    db: AsyncSession,
+    incident_id: UUID,
+    notes: str | None = None,
+    actor: AuthenticatedActor | None = None,
 ) -> IncidentDetailOut:
     """Dismiss an incident as a false alert and close it."""
     return await review_incident(
@@ -173,11 +185,14 @@ async def dismiss_incident(
         incident_id=incident_id,
         action="dismissed",
         notes=notes or "Dismissed as false alert by human reviewer.",
+        actor=actor,
     )
 
 
 async def get_evidence_asset_and_log(
-    db: AsyncSession, asset_id: UUID
+    db: AsyncSession,
+    asset_id: UUID,
+    actor: AuthenticatedActor | None = None,
 ) -> EvidenceAsset:
     """Retrieve an EvidenceAsset and write an immutable access audit entry."""
     res = await db.execute(select(EvidenceAsset).where(EvidenceAsset.id == asset_id))
@@ -189,7 +204,7 @@ async def get_evidence_asset_and_log(
         )
     db.add(
         AuditLog(
-            actor_label="authorized-reviewer",
+            **audit_actor_fields(actor),
             action="evidence.accessed",
             resource_type="evidence_asset",
             resource_id=str(asset.id),

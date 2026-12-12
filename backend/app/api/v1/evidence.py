@@ -17,11 +17,11 @@ router = APIRouter(prefix="/evidence", tags=["evidence"])
 @router.get("/{asset_id}")
 async def get_evidence_file(
     asset_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> FileResponse:
     """Serve an authorized snapshot or clip and record access in audit_logs."""
-    asset = await incident_service.get_evidence_asset_and_log(db, asset_id)
+    asset = await incident_service.get_evidence_asset_and_log(db, asset_id, actor=actor)
     path = Path(asset.storage_uri)
     if not path.exists():
         raise HTTPException(

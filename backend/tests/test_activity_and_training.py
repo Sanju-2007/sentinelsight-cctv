@@ -329,3 +329,155 @@ def test_training_prepare_dataset_and_metrics(tmp_path: Path) -> None:
     assert metrics["normal_samples"] == 2
     assert metrics["normal_false_unusual_count"] == 1
     assert metrics["normal_false_unusual_rate"] == 0.5
+
+
+def test_state_machine_rejects_brief_occlusion_edge_fall_and_tracks_4k_grid_boundary() -> None:
+    """Fix #11 & #14: shelf occlusion / clipped edges don't false-fire and 40px seams merge in 4K."""
+    # 1. Bottle on adjacent shelf (outside torso box) occluded after frame 1 -> routine SHELF_INTERACTION
+    sm_occ = TemporalActivityStateMachine(frame_width=640, frame_height=480)
+    sm_occ.process_frame(
+        0.0,
+        [FrameTrackInput("Person #101", (100, 100, 180, 340), 0.9)],
+        [FrameObjectInput("BOTTLE", (215, 200, 240, 250), 0.85)],
+        [],
+    )
+    for t in (0.5, 1.0, 1.5):
+        sm_occ.process_frame(
+            t,
+            [FrameTrackInput("Person #101", (102, 100, 182, 340), 0.9)],
+            [],
+            [],
+        )
+    occ_labels = {a.activity_label for a in sm_occ.summarize()}
+    assert "MOVING_ITEM_TOWARDS_BAG" not in occ_labels
+    assert "SHELF_INTERACTION" in occ_labels
+
+    # 2. Edge-clipped person bbox with aspect ~1.25 should NOT false-fire FALLING
+    sm_edge = TemporalActivityStateMachine(frame_width=640, frame_height=480)
+    for t in (0.0, 0.5, 1.0):
+        sm_edge.process_frame(
+            t,
+            [FrameTrackInput("Person #102", (200, 380, 325, 480), 0.9)],
+            [],
+            [],
+        )
+    assert "FALLING" not in {a.activity_label for a in sm_edge.summarize()}
+
+    # 3. High-res 4K unattended object crossing x=399 -> x=403 merges via normalized clustering
+    sm_4k = TemporalActivityStateMachine(
+        frame_width=3840, frame_height=2160, min_unattended_frames=3
+    )
+    for t, cx in ((0.0, 399), (1.0, 401), (2.0, 403)):
+        sm_4k.process_frame(
+            t,
+            [],
+            [FrameObjectInput("BACKPACK", (cx - 30, 500, cx + 30, 580), 0.88)],
+            [],
+        )
+    unattended = [a for a in sm_4k.summarize() if a.activity_label == "LEAVING_OBJECT"]
+    assert len(unattended) == 1
+    assert unattended[0].evidence_objects == ("BACKPACK",)
+
+
+@pytest.mark.asyncio
+async def test_live_playback_invokes_pose_and_action_providers_when_loaded(
+    client: AsyncClient, db_session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #13: live MJPEG tracking invokes ready pose & action providers off the event loop."""
+    from contextlib import asynccontextmanager
+    from sqlalchemy import select
+    from app.models import EvidenceAsset
+    from app.providers.pose import PoseHealth, PoseKeypoints, RTMPoseOnnxProvider
+    from app.services import video_tracking_stream
+
+    class FixturePoseProvider:
+        name = "Fixture RTMPose"
+        provider = "test_fixture"
+        version = "fixture-pose-v1"
+        license_name = "Apache-2.0"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def load(self) -> PoseHealth:
+            return self.health()
+
+        def is_ready(self) -> bool:
+            return True
+
+        def health(self) -> PoseHealth:
+            return PoseHealth(
+                name=self.name,
+                provider=self.provider,
+                version=self.version,
+                license_name=self.license_name,
+                device="cpu",
+                status="ready",
+                detail="Fixture pose provider.",
+            )
+
+        def estimate(self, frame_bgr, person_bbox_xyxy) -> PoseKeypoints:
+            self.calls += 1
+            return PoseKeypoints(
+                keypoints_xyc=(),
+                left_wrist_xy=(120.0, 145.0),
+                right_wrist_xy=None,
+                left_hip_xy=(122.0, 148.0),
+                right_hip_xy=None,
+                torso_aspect_ratio=0.45,
+                model_version=self.version,
+            )
+
+    class CountingActionModel(FixtureActionModel):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict_clip(self, frames_bgr, top_k: int = 3):
+            self.calls += 1
+            return super().predict_clip(frames_bgr, top_k=top_k)
+
+    class CountingDetector(ShelfAndBagDetector):
+        def __init__(self) -> None:
+            self._n = 0
+
+        def detect(self, frame_bgr, confidence_threshold=None):
+            self._n += 1
+            boxes = [DetectionBox("PERSON", "person", 0.94, (80, 40, 160, 210), self.version)]
+            if self._n <= 2:
+                boxes.append(DetectionBox("BOTTLE", "bottle", 0.85, (100, 120, 130, 160), self.version))
+            return boxes
+
+    orig_det = detection_manager.get_provider()
+    pose_fix = FixturePoseProvider()
+    action_fix = CountingActionModel()
+    detection_manager.set_provider(CountingDetector())
+    activity_manager.set_pose_provider(pose_fix)
+    activity_manager.set_action_provider(action_fix)
+
+    @asynccontextmanager
+    async def test_session_ctx():
+        yield db_session
+
+    monkeypatch.setattr(video_tracking_stream, "async_session_factory", test_session_ctx)
+
+    try:
+        mp4 = _create_sample_mp4(tmp_path / "pose_action_live.mp4", frames=10)
+        with mp4.open("rb") as f:
+            up = await client.post(
+                "/api/v1/videos/upload",
+                files={"file": ("pose_action_live.mp4", f, "video/mp4")},
+            )
+        vid_id = up.json()["id"]
+        resp = await client.get(f"/api/v1/videos/{vid_id}/live-tracking-stream?loop=false")
+        assert resp.status_code == 200
+        assert pose_fix.calls >= 1
+        assert action_fix.calls >= 1
+
+        for a in (await db_session.execute(select(EvidenceAsset))).scalars().all():
+            Path(a.storage_uri).unlink(missing_ok=True)
+        await client.delete(f"/api/v1/videos/{vid_id}")
+    finally:
+        detection_manager.set_provider(orig_det)
+        activity_manager.set_pose_provider(RTMPoseOnnxProvider())
+        activity_manager.set_action_provider(VideoMAEActionProvider())
+

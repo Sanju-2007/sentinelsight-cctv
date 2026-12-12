@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import get_settings
 from app.models import AuditLog, Camera, CameraZone
 from app.providers.llm import (
@@ -80,6 +81,7 @@ async def interpret_monitoring_request(
     db: AsyncSession,
     prompt: str,
     save_as_draft: bool = True,
+    actor: AuthenticatedActor | None = None,
 ) -> NLPInterpretResponse:
     """Interpret natural-language monitoring rule, validate schema/resources, and optionally draft."""
     context = await _gather_grounding_context(db)
@@ -184,6 +186,7 @@ async def interpret_monitoring_request(
                 human_review_required=True,
                 source_prompt=prompt,
             ),
+            actor=actor,
         )
         draft_out = MonitoringRuleOut.model_validate(created)
 
@@ -203,7 +206,9 @@ async def interpret_monitoring_request(
 
 
 async def search_incidents_with_nlp(
-    db: AsyncSession, query: str
+    db: AsyncSession,
+    query: str,
+    actor: AuthenticatedActor | None = None,
 ) -> NLPSearchResponse:
     """Convert natural-language incident query into validated parameterized PostgreSQL search."""
     context = await _gather_grounding_context(db)
@@ -263,7 +268,7 @@ async def search_incidents_with_nlp(
 
     db.add(
         AuditLog(
-            actor_label="administrator",
+            **audit_actor_fields(actor),
             action="nlp.incident_search",
             resource_type="event",
             details={"query": query, "matches": len(matches), "mode": mode},

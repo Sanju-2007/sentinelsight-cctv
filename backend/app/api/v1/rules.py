@@ -20,6 +20,7 @@ router = APIRouter(prefix="/rules", tags=["rules"])
 @router.get("", response_model=list[MonitoringRuleOut])
 async def list_rules(
     status_filter: str | None = Query(default=None, alias="status"),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[MonitoringRuleOut]:
     rows = await rule_service.list_rules(db, status_filter=status_filter)
@@ -29,20 +30,20 @@ async def list_rules(
 @router.post("/draft", response_model=MonitoringRuleOut, status_code=status.HTTP_201_CREATED)
 async def create_draft_rule(
     payload: MonitoringRuleCreate,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> MonitoringRuleOut:
-    rule = await rule_service.create_draft_rule(db, payload)
+    rule = await rule_service.create_draft_rule(db, payload, actor=actor)
     return MonitoringRuleOut.model_validate(rule)
 
 
 @router.post("/{rule_id}/activate", response_model=MonitoringRuleOut)
 async def activate_rule(
     rule_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin")),
+    actor: AuthenticatedActor = Depends(require_roles("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> MonitoringRuleOut:
-    rule = await rule_service.activate_rule(db, rule_id)
+    rule = await rule_service.activate_rule(db, rule_id, actor=actor)
     return MonitoringRuleOut.model_validate(rule)
 
 
@@ -50,18 +51,18 @@ async def activate_rule(
 async def update_rule(
     rule_id: UUID,
     payload: MonitoringRuleUpdate,
-    _actor: AuthenticatedActor = Depends(require_roles("admin")),
+    actor: AuthenticatedActor = Depends(require_roles("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> MonitoringRuleOut:
-    rule = await rule_service.update_rule(db, rule_id, payload)
+    rule = await rule_service.update_rule(db, rule_id, payload, actor=actor)
     return MonitoringRuleOut.model_validate(rule)
 
 
 @router.delete("/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_rule(
     rule_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin")),
+    actor: AuthenticatedActor = Depends(require_roles("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    await rule_service.delete_rule(db, rule_id)
+    await rule_service.delete_rule(db, rule_id, actor=actor)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

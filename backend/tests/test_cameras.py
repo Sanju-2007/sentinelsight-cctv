@@ -5,7 +5,9 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AuditLog
+from app.core.config import get_settings
+from app.core.security import decrypt_secret
+from app.models import AuditLog, Camera
 
 
 @pytest.mark.asyncio
@@ -33,6 +35,15 @@ async def test_create_camera_masks_rtsp_credentials_and_writes_audit(
     assert len(audit_rows) == 1
     assert audit_rows[0].action == "camera.created"
     assert "SuperSecret99" not in str(audit_rows[0].details)
+
+    cam_row = (await db_session.execute(select(Camera).where(Camera.camera_code == "CAM-AISLE-01"))).scalar_one()
+    assert cam_row.stream_url_secret is not None
+    assert cam_row.stream_url_secret.startswith("enc:v1:")
+    assert "SuperSecret99" not in cam_row.stream_url_secret
+    assert (
+        decrypt_secret(cam_row.stream_url_secret, get_settings().SECRET_KEY)
+        == "rtsp://operator:SuperSecret99@192.168.1.25:554/h264"
+    )
 
 
 @pytest.mark.asyncio

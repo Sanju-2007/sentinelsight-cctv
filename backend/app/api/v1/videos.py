@@ -1,5 +1,6 @@
 """Video upload, playback, thumbnail, and frame extraction endpoints (Phase 2)."""
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -8,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, Up
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, require_roles
 from app.core.config import Settings, get_settings
 from app.database.session import get_db
 from app.providers.detectors import DetectionBox
@@ -38,6 +40,7 @@ async def upload_video(
     file: UploadFile = File(...),
     camera_id: UUID | None = Form(default=None),
     recorded_at: datetime | None = Form(default=None),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> VideoResponse:
@@ -48,6 +51,7 @@ async def upload_video(
         settings=settings,
         camera_id=camera_id,
         recorded_at=recorded_at,
+        actor=actor,
     )
     return video_service.to_video_response(video)
 
@@ -55,6 +59,7 @@ async def upload_video(
 @router.get("", response_model=list[VideoResponse])
 async def list_videos(
     camera_id: UUID | None = Query(default=None),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[VideoResponse]:
     """List uploaded CCTV videos."""
@@ -65,6 +70,7 @@ async def list_videos(
 @router.get("/{video_id}", response_model=VideoResponse)
 async def get_video(
     video_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoResponse:
     """Retrieve metadata for a single uploaded video."""
@@ -75,6 +81,7 @@ async def get_video(
 @router.get("/{video_id}/stream")
 async def stream_video(
     video_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> FileResponse:
     """Stream uploaded video file with HTTP Range support for browser playback."""
@@ -97,6 +104,7 @@ async def stream_video(
 @router.get("/{video_id}/thumbnail")
 async def get_video_thumbnail(
     video_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> FileResponse:
     """Serve decoded JPEG thumbnail for an uploaded video."""
@@ -115,6 +123,7 @@ async def get_video_thumbnail(
 async def list_sampled_frames(
     video_id: UUID,
     count: int = Query(default=8, ge=1, le=24),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoFramesResponse:
     """Return evenly spaced frame indices and timestamps for timeline inspection."""
@@ -127,12 +136,13 @@ async def get_extracted_frame(
     video_id: UUID,
     frame_index: int,
     annotate: bool = Query(default=False),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Extract a decoded frame as JPEG, optionally overlaid with persisted bounding boxes."""
     video = await video_service.get_video_or_404(db, video_id)
-    jpeg_bytes, timestamp_sec = video_service.extract_frame_jpeg(
-        Path(video.storage_path), frame_index
+    jpeg_bytes, timestamp_sec = await asyncio.to_thread(
+        video_service.extract_frame_jpeg, Path(video.storage_path), frame_index
     )
     if annotate:
         import cv2
@@ -212,6 +222,7 @@ async def get_extracted_frame(
 async def detect_video_objects(
     video_id: UUID,
     payload: VideoDetectRequest | None = None,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoDetectResponse:
     """Run object detection across sampled frames of an uploaded video and persist results."""
@@ -228,6 +239,7 @@ async def detect_video_objects(
 async def track_video_people(
     video_id: UUID,
     payload: VideoTrackRequest | None = None,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoTrackResponse:
     """Run detection + ByteTrack across sampled frames and persist anonymous trajectories."""
@@ -244,6 +256,7 @@ async def track_video_people(
 async def analyze_video_activities(
     video_id: UUID,
     payload: VideoActivityAnalyzeRequest | None = None,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoActivityAnalyzeResponse:
     """Run temporal activity state machine (and optional VideoMAE model) on a recording."""
@@ -260,6 +273,7 @@ async def analyze_video_activities(
 async def detect_video_incidents(
     video_id: UUID,
     payload: VideoDetectIncidentsRequest | None = None,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoDetectIncidentsResponse:
     """Run full Phase 3-6 pipeline: detect, track, evaluate rules, and save incident evidence."""
@@ -288,6 +302,7 @@ async def live_tracking_stream(
     video_id: UUID,
     request: Request,
     loop: bool = Query(default=False),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
     """Stream uploaded video frame-by-frame with live person tracking & movement trails."""
@@ -301,6 +316,7 @@ async def live_tracking_stream(
 @router.get("/{video_id}/live-tracking-status")
 async def live_tracking_status(
     video_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Return real-time people count and movement labels for a playing video."""
@@ -311,8 +327,9 @@ async def live_tracking_status(
 @router.delete("/{video_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_video(
     video_id: UUID,
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Delete an uploaded video and its stored files."""
-    await video_service.delete_video(db, video_id)
+    await video_service.delete_video(db, video_id, actor=actor)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,6 +1,7 @@
 """Evidence capture: face-blurred snapshots, pre/post video clips, and retention cleanup (Phase 6)."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
+import logging
 from pathlib import Path
 from uuid import UUID
 
@@ -9,9 +10,13 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import Settings
 from app.models import AuditLog, EvidenceAsset
+from app.services.storage_service import storage_manager
 from app.services.video_service import resolve_storage_dir
+
+logger = logging.getLogger("sentinelsight.evidence")
 
 
 def blur_faces_in_frame(frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
@@ -21,10 +26,14 @@ def blur_faces_in_frame(frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
     """
     out = frame_bgr.copy()
     try:
-        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", "")
+        if not haar_dir:
+            return out, False
+        cascade_path = Path(haar_dir) / "haarcascade_frontalface_default.xml"
         if not cascade_path.exists():
             return out, False
-        detector = cv2.CascadeClassifier(str(cascade_path))
+        cascade_cls = cv2.CascadeClassifier  # type: ignore[attr-defined]
+        detector = cascade_cls(str(cascade_path))
         gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
         faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(20, 20))
         for (x, y, w, h) in faces:
@@ -33,14 +42,16 @@ def blur_faces_in_frame(frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
                 k = max(15, (min(w, h) // 3) | 1)
                 out[y : y + h, x : x + w] = cv2.GaussianBlur(roi, (k, k), 0)
         return out, True
-    except Exception:
+    except Exception as exc:
+        logger.warning("Face redaction Haar cascade failed: %s", exc)
         return out, False
 
 
 def _open_clip_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.VideoWriter:
     """Open H.264 (avc1) VideoWriter with mp4v fallback."""
+    fourcc_fn = cv2.VideoWriter_fourcc  # type: ignore[attr-defined]
     for codec in ("avc1", "mp4v"):
-        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), fps, size)
+        writer = cv2.VideoWriter(str(path), fourcc_fn(*codec), fps, size)
         if writer.isOpened():
             return writer
         writer.release()
@@ -154,12 +165,14 @@ def extract_event_clip_from_video(
 
 def compute_retention_deadline(settings: Settings) -> datetime:
     """Compute UTC expiration timestamp from EVIDENCE_RETENTION_DAYS."""
-    return datetime.now(timezone.utc) + timedelta(days=settings.EVIDENCE_RETENTION_DAYS)
+    return datetime.now(UTC) + timedelta(days=settings.EVIDENCE_RETENTION_DAYS)
 
 
-async def purge_expired_evidence(db: AsyncSession) -> int:
+async def purge_expired_evidence(
+    db: AsyncSession, actor: AuthenticatedActor | None = None
+) -> int:
     """Delete expired evidence asset files and database records."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     res = await db.execute(
         select(EvidenceAsset).where(
             EvidenceAsset.retention_until.is_not(None),
@@ -167,14 +180,15 @@ async def purge_expired_evidence(db: AsyncSession) -> int:
         )
     )
     expired = list(res.scalars().all())
+    backend = storage_manager.get_backend()
     for asset in expired:
-        Path(asset.storage_uri).unlink(missing_ok=True)
+        backend.delete_object(asset.storage_uri)
         await db.delete(asset)
 
     if expired:
         db.add(
             AuditLog(
-                actor_label="system-retention",
+                **audit_actor_fields(actor),
                 action="evidence.retention_purged",
                 resource_type="evidence_asset",
                 details={"purged_count": len(expired)},

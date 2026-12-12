@@ -1,7 +1,7 @@
 """Person tracking orchestration, trajectory overlay rendering, and persistence (Phase 4)."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from uuid import UUID
 
@@ -192,7 +192,7 @@ async def track_objects_in_video(
 
     base_ts = video.recorded_at or video.uploaded_at or utc_now()
     if base_ts.tzinfo is None:
-        base_ts = base_ts.replace(tzinfo=timezone.utc)
+        base_ts = base_ts.replace(tzinfo=UTC)
 
     tracker = create_tracker_instance()
     track_accum: dict[str, dict] = {}
@@ -270,8 +270,12 @@ async def track_objects_in_video(
     det_count = 0
     for frame_idx, frame_ts, boxes, det_to_label in frame_assignments:
         for d_idx, box in enumerate(boxes):
-            label = det_to_label.get(d_idx)
-            trk_uuid = track_models[label].id if label and label in track_models else None
+            trk_label = det_to_label.get(d_idx)
+            trk_uuid = (
+                track_models[trk_label].id
+                if trk_label and trk_label in track_models
+                else None
+            )
             db.add(
                 Detection(
                     camera_id=video.camera_id,

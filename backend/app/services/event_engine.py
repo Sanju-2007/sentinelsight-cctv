@@ -1,6 +1,7 @@
 """Temporal event-processing engine: rules, schedules, deduplication, and incident creation (Phase 6)."""
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, tzinfo, UTC
+import logging
 from pathlib import Path
 import sys
 import uuid
@@ -22,6 +23,7 @@ from app.models import (
     Track,
     UploadedVideo,
 )
+from app.services.activity_service import _extract_bgr_frames, activity_manager
 from app.services.detection_service import detection_manager, run_video_frames_inference
 from app.services.evidence_service import (
     compute_retention_deadline,
@@ -42,6 +44,8 @@ from ai.event_detection.state_machine import (  # noqa: E402
     TemporalActivityStateMachine,
     ZoneDef,
 )
+
+logger = logging.getLogger("sentinelsight.event_engine")
 
 # Maps observable activity labels -> non-accusatory candidate incident categories
 ACTIVITY_TO_INCIDENT_CATEGORY: dict[str, tuple[str, str]] = {
@@ -64,10 +68,12 @@ def is_timestamp_in_schedule(ts_utc: datetime, schedule: dict | None) -> bool:
         return True
 
     tz_name = str(schedule.get("timezone", "Asia/Kolkata"))
+    tz: tzinfo
     try:
         tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = timezone.utc
+    except Exception as exc:
+        logger.warning("Invalid rule timezone '%s', falling back to UTC: %s", tz_name, exc)
+        tz = UTC
 
     local_t = ts_utc.astimezone(tz).time()
     sh, sm = [int(x) for x in start_str.split(":")]
@@ -102,14 +108,54 @@ def candidate_rule_event_types(rule_event_type: str) -> list[str]:
     return candidates
 
 
+_GENERIC_INTENT_KEYWORDS = frozenset(
+    {"suspicious", "object", "restricted", "fall", "pocket", "bag"}
+)
+
+
+def rule_matches_conditions(
+    conditions: dict | None,
+    evidence_objects: tuple[str, ...] | list[str] = (),
+    evidence_summary: str = "",
+) -> bool:
+    """Enforce optional watched_objects and keyword constraints defined in rule.conditions."""
+    if not conditions or not isinstance(conditions, dict):
+        return True
+
+    watched = [
+        str(obj).strip().upper()
+        for obj in (conditions.get("watched_objects") or [])
+        if str(obj).strip()
+    ]
+    if watched:
+        observed = {str(obj).strip().upper() for obj in evidence_objects if str(obj).strip()}
+        if not observed or not (observed & set(watched)):
+            return False
+
+    raw_keywords = [
+        str(kw).strip().lower()
+        for kw in (conditions.get("keywords") or [])
+        if str(kw).strip()
+    ]
+    specific_keywords = [kw for kw in raw_keywords if kw not in _GENERIC_INTENT_KEYWORDS]
+    if specific_keywords:
+        haystack = f"{evidence_summary} {' '.join(evidence_objects)}".lower()
+        if not any(kw in haystack for kw in specific_keywords):
+            return False
+
+    return True
+
+
 def select_matching_active_rule(
     rules: list,
     rule_event_type: str,
     camera_id: uuid.UUID | None,
     zone_id: uuid.UUID | None,
     event_ts: datetime,
+    evidence_objects: tuple[str, ...] | list[str] = (),
+    evidence_summary: str = "",
 ):
-    """Select highest-priority matching rule (exact match first, then catch-all)."""
+    """Select highest-priority matching rule (exact match first, enforcing rule.conditions)."""
     allowed = set(candidate_rule_event_types(rule_event_type))
     filtered = [r for r in rules if r.event_type in allowed]
     filtered.sort(key=lambda r: (0 if r.event_type == rule_event_type else 1))
@@ -119,6 +165,12 @@ def select_matching_active_rule(
         if rule.zone_id is not None and rule.zone_id != zone_id:
             continue
         if not is_timestamp_in_schedule(event_ts, rule.schedule):
+            continue
+        if not rule_matches_conditions(
+            getattr(rule, "conditions", None),
+            evidence_objects=evidence_objects,
+            evidence_summary=evidence_summary,
+        ):
             continue
         return rule
     return None
@@ -130,6 +182,8 @@ async def _find_matching_active_rule(
     camera_id: uuid.UUID | None,
     zone_id: uuid.UUID | None,
     event_ts: datetime,
+    evidence_objects: tuple[str, ...] | list[str] = (),
+    evidence_summary: str = "",
 ) -> tuple[MonitoringRule | None, bool]:
     """Find matching active rule (exact type first, then catch-all suspicious_activity)."""
     candidate_types = candidate_rule_event_types(rule_event_type)
@@ -145,6 +199,8 @@ async def _find_matching_active_rule(
         camera_id=camera_id,
         zone_id=zone_id,
         event_ts=event_ts,
+        evidence_objects=evidence_objects,
+        evidence_summary=evidence_summary,
     )
     return matched, False
 
@@ -269,18 +325,39 @@ async def evaluate_frame_batches_for_incidents(
 
     base_ts = video.recorded_at or video.uploaded_at or utc_now()
     if base_ts.tzinfo is None:
-        base_ts = base_ts.replace(tzinfo=timezone.utc)
+        base_ts = base_ts.replace(tzinfo=UTC)
 
     track_last_box: dict[str, tuple[int, tuple[float, float, float, float], list[float]]] = {}
     track_meta: dict[str, dict] = {}
+    pose_ready = activity_manager.is_pose_ready()
+    action_ready = activity_manager.is_action_ready()
+    frames_for_models: list = []
+    if (pose_ready or (run_action_model and action_ready)) and video.storage_path:
+        frames_for_models = await asyncio.to_thread(
+            _extract_bgr_frames, Path(video.storage_path), indices
+        )
 
-    for frame_idx, offset_sec, boxes in inferred:
+    for pos_idx, (frame_idx, offset_sec, boxes) in enumerate(inferred):
         frame_ts = base_ts + timedelta(seconds=offset_sec)
         tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
+        wrist_flags = (
+            await asyncio.to_thread(
+                activity_manager.estimate_wrist_hip_flags,
+                frames_for_models[pos_idx],
+                tracked,
+            )
+            if pose_ready and pos_idx < len(frames_for_models)
+            else {}
+        )
         t_inputs = []
         for t in tracked:
             t_inputs.append(
-                FrameTrackInput(t.local_track_label, t.bbox_xyxy, t.confidence)
+                FrameTrackInput(
+                    t.local_track_label,
+                    t.bbox_xyxy,
+                    t.confidence,
+                    pose_wrist_near_hip=wrist_flags.get(t.local_track_label, False),
+                )
             )
             entry = track_meta.setdefault(
                 t.local_track_label,
@@ -336,7 +413,25 @@ async def evaluate_frame_batches_for_incidents(
             track_rows[label] = row
         await db.flush()
 
-    activities: list[ObservableActivityOutput] = sm.summarize()
+    action_preds_dicts: list[dict] = []
+    if run_action_model and action_ready and frames_for_models:
+        preds = await asyncio.to_thread(
+            activity_manager.predict_clip, frames_for_models, 3
+        )
+        action_preds_dicts = [
+            {
+                "action_label": p.action_label,
+                "raw_label": p.raw_label,
+                "confidence": p.confidence,
+                "is_experimental": p.is_experimental,
+                "note": p.note,
+            }
+            for p in preds
+        ]
+
+    activities: list[ObservableActivityOutput] = sm.summarize(
+        action_predictions=action_preds_dicts
+    )
     created_events: list[Event] = []
     deduplicated_count = 0
     detector_version = detection_manager.health().version
@@ -357,6 +452,8 @@ async def evaluate_frame_batches_for_incidents(
             camera_id=video.camera_id,
             zone_id=matched_zone.id if matched_zone else None,
             event_ts=event_start_ts,
+            evidence_objects=act.evidence_objects,
+            evidence_summary=act.evidence_summary,
         )
         # Routine activities only escalate to alerts if explicitly matched by an active Smart Rule
         if act.is_normal and matched_rule is None:

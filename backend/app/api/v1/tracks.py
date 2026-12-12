@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, require_roles
 from app.database.session import get_db
 from app.schemas.tracking import TrackResponse
 from app.services import tracking_service
@@ -18,6 +19,7 @@ async def list_tracks(
     video_id: UUID | None = Query(default=None),
     is_active: bool | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=1000),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[TrackResponse]:
     """Query persisted camera-local anonymous person tracks."""
@@ -34,6 +36,7 @@ async def list_tracks(
 @router.get("/{track_id}", response_model=TrackResponse)
 async def get_track(
     track_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> TrackResponse:
     """Retrieve a single anonymous track and its trajectory history."""

@@ -1,14 +1,16 @@
 """Camera CRUD, connection probing, and live ingestion lifecycle service."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import mask_stream_url
+from app.core.auth import AuthenticatedActor, audit_actor_fields
+from app.core.config import get_settings
+from app.core.security import decrypt_secret, encrypt_secret, mask_stream_url
 from app.models import AuditLog, Camera, Detection, UploadedVideo
 from app.schemas.camera import (
     CameraConnectionTestResponse,
@@ -51,8 +53,12 @@ async def get_camera_or_404(db: AsyncSession, camera_id: UUID) -> Camera:
     return _sync_worker_fields(camera)
 
 
-async def create_camera(db: AsyncSession, payload: CameraCreate) -> Camera:
-    """Register a new authorized camera with masked public stream URL."""
+async def create_camera(
+    db: AsyncSession,
+    payload: CameraCreate,
+    actor: AuthenticatedActor | None = None,
+) -> Camera:
+    """Register a new authorized camera with masked public stream URL and encrypted secret URL."""
     existing = await db.execute(
         select(Camera).where(Camera.camera_code == payload.camera_code)
     )
@@ -62,14 +68,16 @@ async def create_camera(db: AsyncSession, payload: CameraCreate) -> Camera:
             detail=f"Camera code '{payload.camera_code}' already exists.",
         )
 
+    settings = get_settings()
     masked_url = mask_stream_url(payload.stream_url)
+    encrypted_url = encrypt_secret(payload.stream_url, settings.SECRET_KEY)
     camera = Camera(
         camera_code=payload.camera_code,
         name=payload.name,
         location=payload.location,
         stream_type=payload.stream_type,
         stream_url_masked=masked_url,
-        stream_url_secret=payload.stream_url,
+        stream_url_secret=encrypted_url,
         status="disconnected" if payload.is_enabled else "disabled",
         is_enabled=payload.is_enabled,
         fps_target=payload.fps_target,
@@ -81,7 +89,7 @@ async def create_camera(db: AsyncSession, payload: CameraCreate) -> Camera:
 
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.created",
             resource_type="camera",
             resource_id=str(camera.id),
@@ -98,15 +106,19 @@ async def create_camera(db: AsyncSession, payload: CameraCreate) -> Camera:
 
 
 async def update_camera(
-    db: AsyncSession, camera_id: UUID, payload: CameraUpdate
+    db: AsyncSession,
+    camera_id: UUID,
+    payload: CameraUpdate,
+    actor: AuthenticatedActor | None = None,
 ) -> Camera:
-    """Update camera settings while preserving credential masking."""
+    """Update camera settings while preserving credential masking and encryption."""
     camera = await get_camera_or_404(db, camera_id)
 
     update_data = payload.model_dump(exclude_unset=True)
     if "stream_url" in update_data:
         raw_url = update_data.pop("stream_url")
-        camera.stream_url_secret = raw_url
+        settings = get_settings()
+        camera.stream_url_secret = encrypt_secret(raw_url, settings.SECRET_KEY)
         camera.stream_url_masked = mask_stream_url(raw_url)
 
     for field, value in update_data.items():
@@ -121,7 +133,7 @@ async def update_camera(
 
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.updated",
             resource_type="camera",
             resource_id=str(camera.id),
@@ -133,7 +145,11 @@ async def update_camera(
     return _sync_worker_fields(camera)
 
 
-async def delete_camera(db: AsyncSession, camera_id: UUID) -> None:
+async def delete_camera(
+    db: AsyncSession,
+    camera_id: UUID,
+    actor: AuthenticatedActor | None = None,
+) -> None:
     """Stop any running worker, remove a camera configuration, and log the action."""
     camera = await get_camera_or_404(db, camera_id)
     code = camera.camera_code
@@ -141,7 +157,7 @@ async def delete_camera(db: AsyncSession, camera_id: UUID) -> None:
     await db.delete(camera)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.deleted",
             resource_type="camera",
             resource_id=str(camera_id),
@@ -167,7 +183,7 @@ async def _resolve_camera_source(
 
     if camera.stream_url_secret:
         is_file = camera.stream_type in ("file", "upload")
-        raw = camera.stream_url_secret
+        raw = decrypt_secret(camera.stream_url_secret, get_settings().SECRET_KEY) or ""
         if raw.startswith("file://"):
             raw = raw[len("file://") :]
             is_file = True
@@ -188,7 +204,9 @@ async def _resolve_camera_source(
 
 
 async def test_camera_connection(
-    db: AsyncSession, camera_id: UUID
+    db: AsyncSession,
+    camera_id: UUID,
+    actor: AuthenticatedActor | None = None,
 ) -> CameraConnectionTestResponse:
     """Probe camera connectivity via OpenCV and persist metadata/errors."""
     camera = await get_camera_or_404(db, camera_id)
@@ -202,14 +220,14 @@ async def test_camera_connection(
     if result.reachable:
         camera.resolution_width = result.resolution_width
         camera.resolution_height = result.resolution_height
-        camera.last_heartbeat_at = datetime.now(timezone.utc)
+        camera.last_heartbeat_at = datetime.now(UTC)
         camera.last_error = None
     else:
         camera.last_error = result.detail
 
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.connection_tested",
             resource_type="camera",
             resource_id=str(camera.id),
@@ -227,6 +245,7 @@ async def start_camera_ingestion(
     loop_video: bool = True,
     detect_objects: bool = False,
     track_people: bool = False,
+    actor: AuthenticatedActor | None = None,
 ) -> CameraIngestionStatusResponse:
     """Start bounded frame ingestion for a camera or linked video."""
     camera = await get_camera_or_404(db, camera_id)
@@ -258,7 +277,7 @@ async def start_camera_ingestion(
     camera.last_error = worker_status.last_error
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.ingestion_started",
             resource_type="camera",
             resource_id=str(camera.id),
@@ -330,7 +349,9 @@ async def detect_latest_camera_frame(
 
 
 async def stop_camera_ingestion(
-    db: AsyncSession, camera_id: UUID
+    db: AsyncSession,
+    camera_id: UUID,
+    actor: AuthenticatedActor | None = None,
 ) -> CameraIngestionStatusResponse:
     """Stop active camera ingestion worker and update PostgreSQL state."""
     camera = await get_camera_or_404(db, camera_id)
@@ -338,7 +359,7 @@ async def stop_camera_ingestion(
     camera.status = "disconnected" if camera.is_enabled else "disabled"
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera.ingestion_stopped",
             resource_type="camera",
             resource_id=str(camera.id),

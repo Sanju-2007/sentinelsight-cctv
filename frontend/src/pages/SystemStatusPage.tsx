@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Box, Gauge, Sliders } from "lucide-react";
 import { StatusPill } from "../components/StatusPill";
 import type {
@@ -52,30 +52,37 @@ export function SystemStatusPage({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [confThresh, setConfThresh] = useState(
-    systemSettings?.detector_confidence_threshold ?? 0.45
-  );
-  const [fpsTarget, setFpsTarget] = useState(
-    systemSettings?.target_inference_fps ?? 5
-  );
-  const [dedupSec, setDedupSec] = useState(
-    systemSettings?.event_dedup_window_seconds ?? 60
-  );
-  const [retentionDays, setRetentionDays] = useState(
-    systemSettings?.evidence_retention_days ?? 30
-  );
-  const [blurFaces, setBlurFaces] = useState(
-    systemSettings?.face_blur_thumbnails ?? true
-  );
+  const [settingsDraft, setSettingsDraft] = useState<{
+    confThresh?: number;
+    fpsTarget?: number;
+    dedupSec?: number;
+    retentionDays?: number;
+    blurFaces?: boolean;
+  }>({});
 
-  useEffect(() => {
-    if (!systemSettings) return;
-    setConfThresh(systemSettings.detector_confidence_threshold);
-    setFpsTarget(systemSettings.target_inference_fps);
-    setDedupSec(systemSettings.event_dedup_window_seconds);
-    setRetentionDays(systemSettings.evidence_retention_days);
-    setBlurFaces(systemSettings.face_blur_thumbnails);
-  }, [systemSettings]);
+  const confThresh =
+    settingsDraft.confThresh ??
+    systemSettings?.detector_confidence_threshold ??
+    0.45;
+  const fpsTarget =
+    settingsDraft.fpsTarget ?? systemSettings?.target_inference_fps ?? 5;
+  const dedupSec =
+    settingsDraft.dedupSec ?? systemSettings?.event_dedup_window_seconds ?? 60;
+  const retentionDays =
+    settingsDraft.retentionDays ?? systemSettings?.evidence_retention_days ?? 30;
+  const blurFaces =
+    settingsDraft.blurFaces ?? systemSettings?.face_blur_thumbnails ?? true;
+
+  const setConfThresh = (v: number) =>
+    setSettingsDraft((prev) => ({ ...prev, confThresh: v }));
+  const setFpsTarget = (v: number) =>
+    setSettingsDraft((prev) => ({ ...prev, fpsTarget: v }));
+  const setDedupSec = (v: number) =>
+    setSettingsDraft((prev) => ({ ...prev, dedupSec: v }));
+  const setRetentionDays = (v: number) =>
+    setSettingsDraft((prev) => ({ ...prev, retentionDays: v }));
+  const setBlurFaces = (v: boolean) =>
+    setSettingsDraft((prev) => ({ ...prev, blurFaces: v }));
 
   const handleLoad = async () => {
     setLoadingWeights(true);
@@ -118,6 +125,7 @@ export function SystemStatusPage({
         evidence_retention_days: retentionDays,
         face_blur_thumbnails: blurFaces,
       });
+      setSettingsDraft({});
       setStatusNotice("Saved detection sensitivity and privacy retention settings.");
     } catch (err) {
       setLoadError(

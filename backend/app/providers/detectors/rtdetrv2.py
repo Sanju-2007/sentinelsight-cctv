@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Any
 
 import cv2
 import numpy as np
@@ -56,9 +57,9 @@ class RTDetrV2Detector:
         self._class_map, self._enabled_classes = load_class_mapping(
             custom_classes_path or None
         )
-        self._processor = None
-        self._model = None
-        self._torch = None
+        self._processor: Any = None
+        self._model: Any = None
+        self._torch: Any = None
         self._status: str = "not_loaded"
         self._detail: str = (
             "Weights not loaded yet. Call POST /api/v1/models/detector/load to initialize."
@@ -87,6 +88,7 @@ class RTDetrV2Detector:
             import torch
             from transformers import RTDetrV2ForObjectDetection
 
+            ImageProcessorCls: Any
             try:
                 from transformers import RTDetrImageProcessorPil as ImageProcessorCls
             except ImportError:
@@ -100,7 +102,7 @@ class RTDetrV2Detector:
             self._torch = torch
             self.active_device = self._resolve_device(torch)
             processor = ImageProcessorCls.from_pretrained(self.version)
-            model = RTDetrV2ForObjectDetection.from_pretrained(self.version)
+            model: Any = RTDetrV2ForObjectDetection.from_pretrained(self.version)
             model.to(self.active_device)
             model.eval()
             self._processor = processor
@@ -176,7 +178,7 @@ class RTDetrV2Detector:
         id2label = self._model.config.id2label
         boxes: list[DetectionBox] = []
         for score, label_id, box in zip(
-            results["scores"], results["labels"], results["boxes"]
+            results["scores"], results["labels"], results["boxes"], strict=True
         ):
             raw_label = str(id2label.get(int(label_id), str(int(label_id)))).lower()
             canonical = self._class_map.get(raw_label, raw_label.upper())

@@ -8,6 +8,7 @@ import { NlpAssistantPage } from "./pages/NlpAssistantPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SystemStatusPage } from "./pages/SystemStatusPage";
 import { apiClient, setAuthToken } from "./services/apiClient";
+import { parseSectionFromLocation, pushSectionHash } from "./utils/routing";
 import type {
   ActionModelHealthResponse,
   AuthStatusResponse,
@@ -34,7 +35,9 @@ const PAGE_TITLES: Record<NavSection, string> = {
 };
 
 export function App() {
-  const [activeSection, setActiveSection] = useState<NavSection>("overview");
+  const [activeSection, setActiveSection] = useState<NavSection>(() =>
+    parseSectionFromLocation()
+  );
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [overview, setOverview] = useState<OverviewMetricsResponse | null>(null);
   const [cameras, setCameras] = useState<CameraRecord[]>([]);
@@ -56,46 +59,63 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const fetchDashboardPayload = useCallback(async () => {
+    const [
+      healthRes,
+      overviewRes,
+      camerasRes,
+      videosRes,
+      incidentsRes,
+      notifsRes,
+      rulesRes,
+      detectorRes,
+      actionRes,
+      settingsRes,
+      authRes,
+    ] = await Promise.all([
+      apiClient.getHealth(),
+      apiClient.getOverview(),
+      apiClient.listCameras(),
+      apiClient.listVideos(),
+      apiClient.listIncidents(),
+      apiClient.listNotifications(),
+      apiClient.listRules(),
+      apiClient.getDetectorHealth(),
+      apiClient.getActionHealth(),
+      apiClient.getSystemSettings(),
+      apiClient.getAuthStatus(),
+    ]);
+    return {
+      healthRes,
+      overviewRes,
+      camerasRes,
+      videosRes,
+      incidentsRes,
+      notifsRes,
+      rulesRes,
+      detectorRes,
+      actionRes,
+      settingsRes,
+      authRes,
+    };
+  }, []);
+
   const loadData = useCallback(async () => {
     setIsRefreshing(true);
     setError(null);
     try {
-      const [
-        healthRes,
-        overviewRes,
-        camerasRes,
-        videosRes,
-        incidentsRes,
-        notifsRes,
-        rulesRes,
-        detectorRes,
-        actionRes,
-        settingsRes,
-        authRes,
-      ] = await Promise.all([
-        apiClient.getHealth(),
-        apiClient.getOverview(),
-        apiClient.listCameras(),
-        apiClient.listVideos(),
-        apiClient.listIncidents(),
-        apiClient.listNotifications(),
-        apiClient.listRules(),
-        apiClient.getDetectorHealth(),
-        apiClient.getActionHealth(),
-        apiClient.getSystemSettings(),
-        apiClient.getAuthStatus(),
-      ]);
-      setHealth(healthRes);
-      setOverview(overviewRes);
-      setCameras(camerasRes);
-      setVideos(videosRes);
-      setIncidents(incidentsRes);
-      setNotifications(notifsRes);
-      setRules(rulesRes);
-      setDetectorHealth(detectorRes);
-      setActionHealth(actionRes);
-      setSystemSettings(settingsRes);
-      setAuthStatus(authRes);
+      const payload = await fetchDashboardPayload();
+      setHealth(payload.healthRes);
+      setOverview(payload.overviewRes);
+      setCameras(payload.camerasRes);
+      setVideos(payload.videosRes);
+      setIncidents(payload.incidentsRes);
+      setNotifications(payload.notifsRes);
+      setRules(payload.rulesRes);
+      setDetectorHealth(payload.detectorRes);
+      setActionHealth(payload.actionRes);
+      setSystemSettings(payload.settingsRes);
+      setAuthStatus(payload.authRes);
     } catch (err) {
       setError(
         err instanceof Error
@@ -106,7 +126,7 @@ export function App() {
     } finally {
       setIsRefreshing(false);
     }
-  }, []);
+  }, [fetchDashboardPayload]);
 
   const refreshAlertsSilent = useCallback(async () => {
     try {
@@ -124,12 +144,57 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    let cancelled = false;
+    fetchDashboardPayload()
+      .then((payload) => {
+        if (cancelled) return;
+        setError(null);
+        setHealth(payload.healthRes);
+        setOverview(payload.overviewRes);
+        setCameras(payload.camerasRes);
+        setVideos(payload.videosRes);
+        setIncidents(payload.incidentsRes);
+        setNotifications(payload.notifsRes);
+        setRules(payload.rulesRes);
+        setDetectorHealth(payload.detectorRes);
+        setActionHealth(payload.actionRes);
+        setSystemSettings(payload.settingsRes);
+        setAuthStatus(payload.authRes);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to connect to SentinelSight backend"
+        );
+        setHealth(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchDashboardPayload]);
 
   useEffect(() => {
     document.title = PAGE_TITLES[activeSection];
   }, [activeSection]);
+
+  const navigateSection = useCallback((section: NavSection) => {
+    pushSectionHash(section);
+    setActiveSection(section);
+  }, []);
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      setActiveSection(parseSectionFromLocation());
+    };
+    window.addEventListener("hashchange", syncFromUrl);
+    window.addEventListener("popstate", syncFromUrl);
+    return () => {
+      window.removeEventListener("hashchange", syncFromUrl);
+      window.removeEventListener("popstate", syncFromUrl);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof WebSocket === "undefined") return;
@@ -241,9 +306,14 @@ export function App() {
     await loadData();
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setAuthToken(null);
-    void loadData();
+    try {
+      await apiClient.logout();
+    } catch {
+      // Ignore network hiccup on logout
+    }
+    await loadData();
   };
 
   const handleUpdateSettings = async (
@@ -268,7 +338,7 @@ export function App() {
   return (
     <DashboardShell
       activeSection={activeSection}
-      onNavigate={setActiveSection}
+      onNavigate={navigateSection}
       onRefresh={() => void loadData()}
       isRefreshing={isRefreshing}
       systemHealthy={systemHealthy}
@@ -282,7 +352,7 @@ export function App() {
         <OverviewPage
           overview={overview}
           error={error}
-          onNavigate={setActiveSection}
+          onNavigate={navigateSection}
         />
       )}
 
@@ -306,7 +376,7 @@ export function App() {
           onRefreshAlerts={refreshAlertsSilent}
           onUploadVideo={handleUploadVideo}
           onDeleteVideo={handleDeleteVideo}
-          onNavigateAlerts={() => setActiveSection("incidents")}
+          onNavigateAlerts={() => navigateSection("incidents")}
         />
       )}
 
@@ -366,7 +436,7 @@ export function App() {
               type="button"
               onClick={() => {
                 setLiveToast(null);
-                setActiveSection("incidents");
+                navigateSection("incidents");
               }}
               className="rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1E40AF]"
             >

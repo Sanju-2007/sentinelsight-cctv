@@ -27,7 +27,10 @@ router = APIRouter(prefix="/cameras", tags=["cameras"])
 
 
 @router.get("", response_model=list[CameraResponse])
-async def list_cameras(db: AsyncSession = Depends(get_db)) -> list[CameraResponse]:
+async def list_cameras(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+    db: AsyncSession = Depends(get_db),
+) -> list[CameraResponse]:
     """List all configured cameras with credentials redacted."""
     cameras = await camera_service.list_cameras(db)
     return [CameraResponse.model_validate(c) for c in cameras]
@@ -36,17 +39,18 @@ async def list_cameras(db: AsyncSession = Depends(get_db)) -> list[CameraRespons
 @router.post("", response_model=CameraResponse, status_code=status.HTTP_201_CREATED)
 async def create_camera(
     payload: CameraCreate,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraResponse:
     """Register a new authorized camera source."""
-    camera = await camera_service.create_camera(db, payload)
+    camera = await camera_service.create_camera(db, payload, actor=actor)
     return CameraResponse.model_validate(camera)
 
 
 @router.get("/{camera_id}", response_model=CameraResponse)
 async def get_camera(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraResponse:
     """Get a single camera by ID."""
@@ -58,38 +62,40 @@ async def get_camera(
 async def update_camera(
     camera_id: UUID,
     payload: CameraUpdate,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraResponse:
     """Update camera settings."""
-    camera = await camera_service.update_camera(db, camera_id, payload)
+    camera = await camera_service.update_camera(db, camera_id, payload, actor=actor)
     return CameraResponse.model_validate(camera)
 
 
 @router.delete("/{camera_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_camera(
     camera_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin")),
+    actor: AuthenticatedActor = Depends(require_roles("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Delete a camera record."""
-    await camera_service.delete_camera(db, camera_id)
+    await camera_service.delete_camera(db, camera_id, actor=actor)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{camera_id}/test-connection", response_model=CameraConnectionTestResponse)
 async def test_camera_connection(
     camera_id: UUID,
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraConnectionTestResponse:
     """Probe camera stream connectivity and update status/resolution in PostgreSQL."""
-    return await camera_service.test_camera_connection(db, camera_id)
+    return await camera_service.test_camera_connection(db, camera_id, actor=actor)
 
 
 @router.post("/{camera_id}/ingestion/start", response_model=CameraIngestionStatusResponse)
 async def start_ingestion(
     camera_id: UUID,
     payload: CameraIngestionStartRequest | None = None,
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraIngestionStatusResponse:
     """Start bounded frame ingestion worker for an authorized camera or attached video."""
@@ -101,21 +107,24 @@ async def start_ingestion(
         loop_video=req.loop_video,
         detect_objects=req.detect_objects,
         track_people=req.track_people,
+        actor=actor,
     )
 
 
 @router.post("/{camera_id}/ingestion/stop", response_model=CameraIngestionStatusResponse)
 async def stop_ingestion(
     camera_id: UUID,
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraIngestionStatusResponse:
     """Stop active ingestion worker for a camera."""
-    return await camera_service.stop_camera_ingestion(db=db, camera_id=camera_id)
+    return await camera_service.stop_camera_ingestion(db=db, camera_id=camera_id, actor=actor)
 
 
 @router.get("/{camera_id}/ingestion/status", response_model=CameraIngestionStatusResponse)
 async def get_ingestion_status(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraIngestionStatusResponse:
     """Return live bounded-queue and reconnection metrics for a camera."""
@@ -126,6 +135,7 @@ async def get_ingestion_status(
 @router.get("/{camera_id}/snapshot.jpg")
 async def get_latest_snapshot(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Return latest ingested JPEG frame for a running camera."""
@@ -150,6 +160,7 @@ async def get_latest_snapshot(
 @router.post("/{camera_id}/detect-snapshot", response_model=list[DetectionRecordResponse])
 async def detect_camera_snapshot(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> list[DetectionRecordResponse]:
     """Run object detection on the camera's latest ingested frame and persist results."""
@@ -159,6 +170,7 @@ async def detect_camera_snapshot(
 @router.get("/{camera_id}/tracks/live", response_model=list[LiveTrackItem])
 async def get_live_camera_tracks(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[LiveTrackItem]:
     """Return active camera-local temporary tracks from the latest ingested frame."""
@@ -186,6 +198,7 @@ async def get_live_camera_tracks(
 @router.get("/{camera_id}/zones", response_model=list[CameraZoneOut])
 async def list_zones(
     camera_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[CameraZoneOut]:
     """List configured polygon zones for a camera."""
@@ -228,6 +241,7 @@ async def delete_zone(
 async def stream_camera_mjpeg(
     camera_id: UUID,
     request: Request,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
     """Browser-compatible MJPEG stream fed from the bounded ingestion queue."""

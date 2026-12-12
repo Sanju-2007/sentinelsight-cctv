@@ -1,15 +1,16 @@
 """System health inspection, RBAC role seeding, and overview queries."""
 
 import importlib.util
-import os
 import platform
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
+from typing import Literal
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import REPO_ROOT, Settings
 from app.models import (
     AuditLog,
@@ -19,12 +20,15 @@ from app.models import (
     MonitoringRule,
     Notification,
     Role,
+    SystemSetting,
     Track,
     UploadedVideo,
 )
 from app.services.activity_service import activity_manager
+from app.services.cache_service import state_store
 from app.services.detection_service import detection_manager
 from app.services.ingestion_service import ingestion_manager
+from app.services.storage_service import storage_manager
 from app.schemas.system import (
     CameraSummaryItem,
     ComponentHealth,
@@ -135,26 +139,19 @@ def _resolve_path(raw_path: str) -> Path:
 
 
 def check_storage_health(settings: Settings) -> ComponentHealth:
-    """Verify local storage directories exist and are writable."""
+    """Verify configured object storage backend (local or MinIO/S3) is reachable and writable."""
     try:
-        storage_root = _resolve_path(settings.STORAGE_ROOT)
-        storage_root.mkdir(parents=True, exist_ok=True)
-        if not os.access(storage_root, os.W_OK):
-            return ComponentHealth(
-                name="storage",
-                status="degraded",
-                detail=f"Storage directory {storage_root} is not writable.",
-            )
+        ok, detail = storage_manager.get_backend(settings).health_check()
         return ComponentHealth(
             name="storage",
-            status="healthy",
-            detail=f"Local development storage writable at {storage_root}.",
+            status="healthy" if ok else "degraded",
+            detail=detail,
         )
-    except OSError as exc:
+    except Exception as exc:
         return ComponentHealth(
             name="storage",
             status="unavailable",
-            detail=f"Storage initialization failed: {exc}",
+            detail=f"Storage check failed: {exc}",
         )
 
 
@@ -183,7 +180,7 @@ def inspect_runtime_capabilities(settings: Settings) -> RuntimeCapabilities:
 
     if torch_spec is not None:
         try:
-            import torch  # type: ignore
+            import torch
 
             cuda_available = bool(torch.cuda.is_available())
         except Exception:
@@ -205,7 +202,7 @@ async def get_health_status(db: AsyncSession, settings: Settings) -> HealthRespo
     """Build health payload for GET /api/v1/health."""
     db_health = await check_database_health(db)
     storage_health = check_storage_health(settings)
-    overall = (
+    overall: Literal["healthy", "degraded"] = (
         "healthy"
         if db_health.status == "healthy" and storage_health.status == "healthy"
         else "degraded"
@@ -215,7 +212,7 @@ async def get_health_status(db: AsyncSession, settings: Settings) -> HealthRespo
         app_name=settings.APP_NAME,
         version=settings.APP_VERSION,
         environment=settings.APP_ENV,
-        timestamp_utc=datetime.now(timezone.utc),
+        timestamp_utc=datetime.now(UTC),
         database=db_health,
         storage=storage_health,
     )
@@ -245,7 +242,7 @@ async def get_system_status(
     )
 
     det_health = detection_manager.health()
-    det_component_status = (
+    det_component_status: Literal["healthy", "degraded", "unavailable", "not_configured"] = (
         "healthy"
         if det_health.status == "ready"
         else "not_configured"
@@ -255,14 +252,14 @@ async def get_system_status(
 
     pose_h = activity_manager.pose_health()
     action_h = activity_manager.action_health()
-    pose_status = (
+    pose_status: Literal["healthy", "degraded", "unavailable", "not_configured"] = (
         "healthy"
         if pose_h.status == "ready"
         else "not_configured"
         if pose_h.status == "not_loaded"
         else "unavailable"
     )
-    action_status = (
+    action_status: Literal["healthy", "degraded", "unavailable", "not_configured"] = (
         "healthy"
         if action_h.status == "ready"
         else "not_configured"
@@ -315,10 +312,12 @@ async def get_system_status(
         ),
     ]
 
-    overall = "healthy" if db_health.status == "healthy" else "degraded"
+    overall: Literal["healthy", "degraded"] = (
+        "healthy" if db_health.status == "healthy" else "degraded"
+    )
     return SystemStatusResponse(
         status=overall,
-        timestamp_utc=datetime.now(timezone.utc),
+        timestamp_utc=datetime.now(UTC),
         display_timezone=settings.DISPLAY_TIMEZONE,
         runtime=runtime,
         components=components,
@@ -413,3 +412,81 @@ async def get_overview_metrics(db: AsyncSession) -> OverviewMetricsResponse:
         ],
         recent_audit_events=audits,
     )
+
+
+_RUNTIME_SETTING_MAP: dict[str, tuple[str, type]] = {
+    "detector_confidence_threshold": ("DETECTOR_CONFIDENCE_THRESHOLD", float),
+    "target_inference_fps": ("TARGET_INFERENCE_FPS", int),
+    "event_dedup_window_seconds": ("EVENT_DEDUP_WINDOW_SECONDS", int),
+    "evidence_retention_days": ("EVIDENCE_RETENTION_DAYS", int),
+    "face_blur_thumbnails": ("FACE_BLUR_THUMBNAILS", bool),
+}
+
+
+def apply_runtime_settings_dict(settings: Settings, config: dict) -> None:
+    """Apply persisted configuration dictionary cleanly to Settings and live detector."""
+    for field_key, (attr_name, caster) in _RUNTIME_SETTING_MAP.items():
+        if field_key in config and config[field_key] is not None:
+            setattr(settings, attr_name, caster(config[field_key]))
+    if "detector_confidence_threshold" in config:
+        provider = detection_manager.get_provider()
+        if hasattr(provider, "confidence_threshold"):
+            provider.confidence_threshold = settings.DETECTOR_CONFIDENCE_THRESHOLD
+
+
+async def load_persisted_runtime_settings(
+    db: AsyncSession, settings: Settings
+) -> dict:
+    """Load persisted runtime_config row from PostgreSQL and apply to Settings."""
+    row = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.setting_key == "runtime_config")
+        )
+    ).scalar_one_or_none()
+    if row is None or not row.config:
+        return {}
+    apply_runtime_settings_dict(settings, row.config)
+    return dict(row.config)
+
+
+async def save_runtime_settings(
+    db: AsyncSession,
+    settings: Settings,
+    updates: dict,
+    actor: AuthenticatedActor | None = None,
+) -> None:
+    """Persist runtime setting overrides in PostgreSQL and apply immediately."""
+    row = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.setting_key == "runtime_config")
+        )
+    ).scalar_one_or_none()
+
+    merged: dict = dict(row.config) if (row and row.config) else {}
+    for k, v in updates.items():
+        if k in _RUNTIME_SETTING_MAP:
+            merged[k] = _RUNTIME_SETTING_MAP[k][1](v)
+
+    apply_runtime_settings_dict(settings, merged)
+
+    if row is None:
+        row = SystemSetting(
+            setting_key="runtime_config",
+            config=merged,
+            updated_by=actor.user_id if actor else None,
+        )
+        db.add(row)
+    else:
+        row.config = merged
+        row.updated_by = actor.user_id if actor else None
+
+    state_store.set_json("sentinelsight:runtime_config", merged, ttl_seconds=3600)
+    db.add(
+        AuditLog(
+            **audit_actor_fields(actor),
+            action="system.settings_updated",
+            resource_type="system_settings",
+            details=updates,
+        )
+    )
+    await db.commit()

@@ -57,6 +57,7 @@ class FrameTrackInput:
     local_track_label: str
     bbox_xyxy: tuple[float, float, float, float]
     confidence: float
+    pose_wrist_near_hip: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class ObservableActivityOutput:
     evidence_summary: str
     uncertainty_notes: str
     supporting_stages: tuple[str, ...]
+    evidence_objects: tuple[str, ...] = ()
 
 
 def _bbox_overlaps(
@@ -98,6 +100,8 @@ class _TrackTemporalState:
     last_sec: float
     positions: list[tuple[float, float, float]] = field(default_factory=list)  # (t, cx, cy)
     aspect_ratios: list[float] = field(default_factory=list)
+    unclipped_wide_frames: int = 0
+    severe_wide_frames: int = 0
     zones_visited: list[str] = field(default_factory=list)
     restricted_frames: int = 0
     restricted_first_sec: float | None = None
@@ -106,10 +110,24 @@ class _TrackTemporalState:
     near_bag_frames: int = 0
     item_disappeared_frames: int = 0
     item_in_torso_frames: int = 0
+    wrist_pocket_frames: int = 0
+    involved_objects: set[str] = field(default_factory=set)
     last_item_class: str | None = None
     last_item_sec: float | None = None
     stages: list[str] = field(default_factory=list)
     concealment_state: str = "IDLE"
+
+
+@dataclass
+class _UnattendedCluster:
+    """Scale-invariant spatial cluster for tracking potential unattended objects."""
+
+    class_name: str
+    norm_cx: float
+    norm_cy: float
+    streak: int
+    first_sec: float
+    last_sec: float
 
 
 class TemporalActivityStateMachine:
@@ -131,9 +149,7 @@ class TemporalActivityStateMachine:
         self.min_unattended_frames = max(2, min_unattended_frames)
 
         self._tracks: dict[str, _TrackTemporalState] = {}
-        self._unattended_object_streaks: dict[str, int] = {}
-        self._unattended_first_sec: dict[str, float] = {}
-        self._unattended_last_sec: dict[str, float] = {}
+        self._unattended_clusters: list[_UnattendedCluster] = []
 
     def _normalize_zone_polygon(self, poly: list[list[float]]) -> list[list[float]]:
         """Support both normalized [0..1] polygons and pixel coordinates."""
@@ -196,6 +212,17 @@ class TemporalActivityStateMachine:
 
             # Check proximity to products/bottles/boxes and bags/backpacks
             px1, py1, px2, py2 = trk.bbox_xyxy
+            is_edge_clipped = (
+                px1 <= 4.0
+                or py1 <= 4.0
+                or px2 >= self.frame_width - 4.0
+                or py2 >= self.frame_height - 4.0
+            )
+            if aspect >= 1.35 and not is_edge_clipped:
+                st.unclipped_wide_frames += 1
+            if aspect >= 1.55:
+                st.severe_wide_frames += 1
+
             ph = max(1.0, py2 - py1)
             pocket_y_min = py1 + 0.38 * ph
             pocket_y_max = py1 + 0.85 * ph
@@ -210,20 +237,29 @@ class TemporalActivityStateMachine:
                 )
             ]
             near_product = len(nearby_items) > 0
-            near_bag = any(
-                obj.class_name in ("BAG", "BACKPACK")
+            nearby_bags = [
+                obj
+                for obj in objects
+                if obj.class_name in ("BAG", "BACKPACK")
                 and (
                     _distance((cx, cy), _bbox_center(obj.bbox_xyxy)) <= self.proximity_px
                     or _bbox_overlaps(trk.bbox_xyxy, obj.bbox_xyxy)
                 )
-                for obj in objects
-            )
+            ]
+            near_bag = len(nearby_bags) > 0
+
+            if trk.pose_wrist_near_hip and st.near_product_frames >= 1:
+                st.wrist_pocket_frames += 1
+                if "STATE_4_POSE_WRIST_POCKET_PROXIMITY" not in st.stages:
+                    st.stages.append("STATE_4_POSE_WRIST_POCKET_PROXIMITY")
 
             if near_product:
                 st.near_product_frames += 1
                 st.item_disappeared_frames = 0
                 st.last_item_class = nearby_items[0].class_name
                 st.last_item_sec = timestamp_sec
+                for item in nearby_items:
+                    st.involved_objects.add(item.class_name)
                 if "STATE_3_PRODUCT_PROXIMITY" not in st.stages:
                     st.stages.append("STATE_3_PRODUCT_PROXIMITY")
                     st.concealment_state = "PRODUCT_INTERACTION"
@@ -237,10 +273,11 @@ class TemporalActivityStateMachine:
                             st.stages.append("STATE_4_ITEM_AT_POCKET_TORSO")
                         break
             elif st.near_product_frames >= 1:
-                # Item previously handled/nearby is no longer visible while person remains present
+                # Item previously handled/nearby left camera view; corroborate before flagging concealment
                 st.item_disappeared_frames += 1
                 if (
                     st.item_disappeared_frames >= 2
+                    and (st.item_in_torso_frames >= 1 or st.wrist_pocket_frames >= 1)
                     and "STATE_4_ITEM_OCCLUDED_OR_POCKETED" not in st.stages
                 ):
                     st.stages.append("STATE_4_ITEM_OCCLUDED_OR_POCKETED")
@@ -248,28 +285,54 @@ class TemporalActivityStateMachine:
 
             if near_bag:
                 st.near_bag_frames += 1
+                for bag in nearby_bags:
+                    st.involved_objects.add(bag.class_name)
                 if st.near_product_frames > 0 and "STATE_4_BAG_PROXIMITY_OBSERVED" not in st.stages:
                     st.stages.append("STATE_4_BAG_PROXIMITY_OBSERVED")
                     st.concealment_state = "POTENTIAL_ITEM_MOVEMENT"
 
-        # Unattended object check: bag/backpack/box with no nearby person across consecutive frames
+        # Unattended object check: scale-invariant normalized clustering (replaces fixed 40px buckets)
         for obj in objects:
             if obj.class_name not in ("BAG", "BACKPACK", "BOX"):
                 continue
             ocx, ocy = _bbox_center(obj.bbox_xyxy)
-            bucket = f"{obj.class_name}_{int(ocx // 40)}_{int(ocy // 40)}"
+            norm_x = ocx / self.frame_width
+            norm_y = ocy / self.frame_height
+
+            matched_cluster: _UnattendedCluster | None = None
+            best_dist = 0.06  # max 6% normalized frame displacement to stay in same cluster
+            for cl in self._unattended_clusters:
+                if cl.class_name != obj.class_name:
+                    continue
+                d = math.hypot(norm_x - cl.norm_cx, norm_y - cl.norm_cy)
+                if d <= best_dist:
+                    best_dist = d
+                    matched_cluster = cl
+
             person_near = any(
                 _distance((ocx, ocy), pc) <= self.proximity_px for pc in person_centers
             )
             if not person_near:
-                self._unattended_object_streaks[bucket] = (
-                    self._unattended_object_streaks.get(bucket, 0) + 1
-                )
-                self._unattended_first_sec.setdefault(bucket, timestamp_sec)
-                self._unattended_last_sec[bucket] = timestamp_sec
-            else:
-                self._unattended_object_streaks[bucket] = 0
-                self._unattended_first_sec.pop(bucket, None)
+                if matched_cluster is None:
+                    self._unattended_clusters.append(
+                        _UnattendedCluster(
+                            class_name=obj.class_name,
+                            norm_cx=norm_x,
+                            norm_cy=norm_y,
+                            streak=1,
+                            first_sec=timestamp_sec,
+                            last_sec=timestamp_sec,
+                        )
+                    )
+                else:
+                    matched_cluster.streak += 1
+                    matched_cluster.norm_cx = 0.6 * matched_cluster.norm_cx + 0.4 * norm_x
+                    matched_cluster.norm_cy = 0.6 * matched_cluster.norm_cy + 0.4 * norm_y
+                    matched_cluster.last_sec = timestamp_sec
+            elif matched_cluster is not None:
+                matched_cluster.streak = 0
+                matched_cluster.first_sec = timestamp_sec
+                matched_cluster.last_sec = timestamp_sec
 
     def summarize(
         self, action_predictions: list[dict] | None = None
@@ -301,9 +364,18 @@ class TemporalActivityStateMachine:
                     )
                 )
 
-            # 2. Possible fall heuristic (wide aspect ratio sustained -> experimental unless action model trained)
-            wide_frames = sum(1 for a in st.aspect_ratios if a >= 1.2)
-            if wide_frames >= 2:
+            # 2. Possible fall heuristic (guard against brief bending & edge-clipped detections)
+            y_drop = (
+                (st.positions[-1][2] - st.positions[0][2])
+                if len(st.positions) >= 2
+                else 0.0
+            )
+            is_fall_candidate = (
+                st.unclipped_wide_frames >= 3
+                or (st.unclipped_wide_frames >= 2 and y_drop >= 0.08 * self.frame_height)
+                or st.severe_wide_frames >= 3
+            )
+            if is_fall_candidate:
                 activities.append(
                     ObservableActivityOutput(
                         activity_label="FALLING",
@@ -316,7 +388,9 @@ class TemporalActivityStateMachine:
                         is_experimental=not self.action_model_fine_tuned,
                         confidence=None,
                         evidence_summary=(
-                            f"{label} bounding box aspect ratio exceeded 1.2 across {wide_frames} frames."
+                            f"{label} showed sustained horizontal posture "
+                            f"({max(st.unclipped_wide_frames, st.severe_wide_frames)} frames, "
+                            f"vertical shift {round(y_drop, 1)} px)."
                         ),
                         uncertainty_notes=(
                             "Experimental posture/aspect cue; confirm visually before dispatch."
@@ -325,10 +399,14 @@ class TemporalActivityStateMachine:
                     )
                 )
 
-            # 3. Multi-stage item interaction + bag OR pocket/disappearance cue (kept separate from theft conclusions!)
+            # 3. Multi-stage item interaction corroborated with bag OR torso/pose-confirmed pocket cue
+            corroborated_pocket_vanish = (
+                st.item_disappeared_frames >= 2
+                and (st.item_in_torso_frames >= 1 or st.wrist_pocket_frames >= 1)
+            )
             if st.near_product_frames >= 1 and (
                 st.near_bag_frames >= 1
-                or st.item_disappeared_frames >= 2
+                or corroborated_pocket_vanish
                 or (st.item_in_torso_frames >= 2 and len(st.positions) >= 3)
             ):
                 item_lbl = st.last_item_class or "object"
@@ -337,10 +415,11 @@ class TemporalActivityStateMachine:
                         f"{label} showed sequential {item_lbl} proximity ({st.near_product_frames} frame(s)) "
                         f"and bag proximity ({st.near_bag_frames} frame(s))."
                     )
-                elif st.item_disappeared_frames >= 2:
+                elif corroborated_pocket_vanish:
                     ev_summary = (
-                        f"{label} handled or stood near {item_lbl} ({st.near_product_frames} frame(s)) "
-                        f"before the {item_lbl} left camera view while {label} remained present ({st.item_disappeared_frames} frames)."
+                        f"{label} brought {item_lbl} into torso/pocket zone before it left view "
+                        f"across {st.item_disappeared_frames} frames"
+                        + (" (pose wrist-hip proximity observed)." if st.wrist_pocket_frames >= 1 else ".")
                     )
                 else:
                     ev_summary = (
@@ -363,6 +442,7 @@ class TemporalActivityStateMachine:
                             "Checkout verification unavailable."
                         ),
                         supporting_stages=tuple(st.stages),
+                        evidence_objects=tuple(sorted(st.involved_objects)),
                     )
                 )
             elif st.shelf_frames >= 1 or st.near_product_frames >= 1:
@@ -382,6 +462,7 @@ class TemporalActivityStateMachine:
                         ),
                         uncertainty_notes="Routine shelf/product interaction observed (flagged only if covered by an active rule).",
                         supporting_stages=tuple(st.stages),
+                        evidence_objects=tuple(sorted(st.involved_objects)),
                     )
                 )
             else:
@@ -412,26 +493,26 @@ class TemporalActivityStateMachine:
                     )
                 )
 
-        # 4. Unattended object check
-        for bucket, streak in self._unattended_object_streaks.items():
-            if streak >= self.min_unattended_frames:
-                obj_cls = bucket.split("_")[0]
+        # 4. Unattended object check (scale-invariant clusters)
+        for cl in self._unattended_clusters:
+            if cl.streak >= self.min_unattended_frames:
                 activities.append(
                     ObservableActivityOutput(
                         activity_label="LEAVING_OBJECT",
                         track_label=None,
                         zone_key=None,
-                        start_sec=self._unattended_first_sec.get(bucket, 0.0),
-                        end_sec=self._unattended_last_sec.get(bucket, 0.0),
+                        start_sec=cl.first_sec,
+                        end_sec=cl.last_sec,
                         state="UNATTENDED_CANDIDATE",
                         is_normal=False,
                         is_experimental=False,
                         confidence=None,
                         evidence_summary=(
-                            f"{obj_cls} remained stationary without an adjacent person across {streak} sampled frames."
+                            f"{cl.class_name} remained stationary without an adjacent person across {cl.streak} sampled frames."
                         ),
                         uncertainty_notes="Verify whether object belongs to staff or an active nearby customer.",
                         supporting_stages=("OBJECT_STATIONARY_NO_PERSON",),
+                        evidence_objects=(cl.class_name,),
                     )
                 )
 

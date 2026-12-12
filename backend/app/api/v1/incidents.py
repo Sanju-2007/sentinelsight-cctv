@@ -27,6 +27,7 @@ async def list_incidents(
     start_time: datetime | None = Query(default=None),
     end_time: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[IncidentSummaryOut]:
     """List candidate incidents with parameterized filters."""
@@ -44,6 +45,7 @@ async def list_incidents(
 @router.get("/{incident_id}", response_model=IncidentDetailOut)
 async def get_incident(
     incident_id: UUID,
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> IncidentDetailOut:
     """Return full incident details, observations, evidence references, and reviews."""
@@ -54,7 +56,7 @@ async def get_incident(
 async def review_incident(
     incident_id: UUID,
     payload: IncidentReviewRequest,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> IncidentDetailOut:
     """Record an authorized human reviewer decision (reviewed, escalated, needs_investigation)."""
@@ -63,6 +65,7 @@ async def review_incident(
         incident_id=incident_id,
         action=payload.action,
         notes=payload.notes,
+        actor=actor,
     )
 
 
@@ -70,7 +73,7 @@ async def review_incident(
 async def dismiss_incident(
     incident_id: UUID,
     payload: IncidentDismissRequest | None = None,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer")),
     db: AsyncSession = Depends(get_db),
 ) -> IncidentDetailOut:
     """Dismiss a candidate incident as a false alert."""
@@ -78,14 +81,15 @@ async def dismiss_incident(
         db=db,
         incident_id=incident_id,
         notes=payload.notes if payload else None,
+        actor=actor,
     )
 
 
 @router.post("/retention/purge")
 async def purge_expired_evidence(
-    _actor: AuthenticatedActor = Depends(require_roles("admin")),
+    actor: AuthenticatedActor = Depends(require_roles("admin")),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int]:
     """Delete expired evidence assets past their configured retention deadline."""
-    purged = await evidence_service.purge_expired_evidence(db)
+    purged = await evidence_service.purge_expired_evidence(db, actor=actor)
     return {"purged_assets": purged}

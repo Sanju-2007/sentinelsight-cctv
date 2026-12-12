@@ -55,6 +55,11 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-cctv_admin}:${POSTGRES_PASSWORD:-change_me_in_env}@postgres:5432/${POSTGRES_DB:-cctv_surveillance}
       DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-cctv_admin}:${POSTGRES_PASSWORD:-change_me_in_env}@postgres:5432/${POSTGRES_DB:-cctv_surveillance}
       REDIS_URL: redis://redis:6379/0
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-change_me_minio}
+      MINIO_BUCKET: ${MINIO_BUCKET:-sentinelsight-evidence}
       CORS_ORIGINS: '["http://localhost:5173","http://127.0.0.1:5173"]'
       COMPUTE_DEVICE: ${COMPUTE_DEVICE:-cpu}
     ports:

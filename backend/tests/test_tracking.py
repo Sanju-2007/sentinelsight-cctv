@@ -330,3 +330,59 @@ async def test_uploaded_video_live_tracking_stream_and_status(
         await client.delete(f"/api/v1/videos/{vid_id}")
     finally:
         detection_manager.set_provider(original_provider)
+
+
+@pytest.mark.asyncio
+async def test_live_video_registry_session_isolation_and_snapshot_copy() -> None:
+    """Stale stream sessions cannot overwrite newer ones and get() returns isolated copies."""
+    import uuid
+
+    vid = uuid.uuid4()
+    registry = video_tracking_stream.VideoLiveTrackingRegistry()
+    s1 = registry.start_session(vid)
+    s2 = registry.start_session(vid)
+    assert registry.is_active_session(vid, s1) is False
+    assert registry.is_active_session(vid, s2) is True
+
+    st_active = video_tracking_stream.VideoLiveTrackingStatus(
+        video_id=str(vid),
+        is_playing=True,
+        completed=False,
+        current_sec=1.5,
+        duration_sec=10.0,
+        progress_pct=15.0,
+        frames_processed=10,
+        processing_fps=24.0,
+        people_count=2,
+        objects_count=15,
+        incidents_saved=1,
+    )
+    registry.update(vid, st_active, session_id=s2)
+
+    st_stale = video_tracking_stream.VideoLiveTrackingStatus(
+        video_id=str(vid),
+        is_playing=False,
+        completed=True,
+        current_sec=9.9,
+        duration_sec=10.0,
+        progress_pct=99.0,
+        frames_processed=99,
+        processing_fps=24.0,
+        people_count=0,
+        objects_count=0,
+        incidents_saved=0,
+    )
+    registry.update(vid, st_stale, session_id=s1)
+
+    snap = registry.get(vid)
+    assert snap is not None
+    assert snap.is_playing is True
+    assert snap.frames_processed == 10
+
+    snap.frames_processed = 999
+    assert registry.get(vid).frames_processed == 10
+
+    lock1 = registry.get_persist_lock(vid)
+    lock2 = registry.get_persist_lock(vid)
+    assert lock1 is lock2
+

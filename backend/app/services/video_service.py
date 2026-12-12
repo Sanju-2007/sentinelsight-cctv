@@ -1,5 +1,6 @@
 """Video upload, OpenCV decoding, metadata extraction, and frame sampling (Phase 2)."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -10,9 +11,11 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import REPO_ROOT, Settings
+from app.core.auth import AuthenticatedActor, audit_actor_fields
+from app.core.config import Settings
 from app.models import AuditLog, Camera, UploadedVideo
 from app.schemas.video import ExtractedFrameInfo, VideoFramesResponse, VideoResponse
+from app.services.storage_service import storage_manager
 
 CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MiB
 
@@ -32,11 +35,8 @@ class VideoProbeResult:
 
 
 def resolve_storage_dir(raw_path: str) -> Path:
-    """Resolve relative storage paths against the repository root."""
-    path = Path(raw_path)
-    resolved = path if path.is_absolute() else REPO_ROOT / path
-    resolved.mkdir(parents=True, exist_ok=True)
-    return resolved
+    """Resolve relative storage paths through the active StorageBackend."""
+    return storage_manager.get_backend().resolve_dir(raw_path)
 
 
 def _decode_fourcc(fourcc_int: int) -> str | None:
@@ -209,6 +209,7 @@ async def upload_video(
     settings: Settings,
     camera_id: uuid.UUID | None = None,
     recorded_at: datetime | None = None,
+    actor: AuthenticatedActor | None = None,
 ) -> UploadedVideo:
     """Validate, stream-save, decode metadata, and persist an uploaded CCTV video."""
     original_name = Path(file.filename or "upload.mp4").name
@@ -268,7 +269,9 @@ async def upload_video(
             detail="Uploaded video file is empty.",
         )
 
-    probe = probe_video_and_save_thumbnail(target_path, thumbnail_path)
+    probe = await asyncio.to_thread(
+        probe_video_and_save_thumbnail, target_path, thumbnail_path
+    )
     if not probe.ok:
         target_path.unlink(missing_ok=True)
         thumbnail_path.unlink(missing_ok=True)
@@ -298,7 +301,7 @@ async def upload_video(
     db.add(video)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="video.uploaded",
             resource_type="video",
             resource_id=str(video.id),
@@ -348,7 +351,11 @@ def build_sampled_frames_timeline(
     )
 
 
-async def delete_video(db: AsyncSession, video_id: uuid.UUID) -> None:
+async def delete_video(
+    db: AsyncSession,
+    video_id: uuid.UUID,
+    actor: AuthenticatedActor | None = None,
+) -> None:
     """Delete an uploaded video record, its files, and log the deletion."""
     video = await get_video_or_404(db, video_id)
     storage_path = Path(video.storage_path)
@@ -358,7 +365,7 @@ async def delete_video(db: AsyncSession, video_id: uuid.UUID) -> None:
     await db.delete(video)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="video.deleted",
             resource_type="video",
             resource_id=str(video_id),
@@ -367,6 +374,7 @@ async def delete_video(db: AsyncSession, video_id: uuid.UUID) -> None:
     )
     await db.commit()
 
-    storage_path.unlink(missing_ok=True)
+    backend = storage_manager.get_backend()
+    backend.delete_object(str(storage_path))
     if thumb_path is not None:
-        thumb_path.unlink(missing_ok=True)
+        backend.delete_object(str(thumb_path))

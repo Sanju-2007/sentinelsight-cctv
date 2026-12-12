@@ -1,13 +1,13 @@
 """SQLAlchemy declarative base with common timestamp helpers."""
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 from sqlalchemy.orm import DeclarativeBase
 
 
 def utc_now() -> datetime:
     """Return current timezone-aware UTC timestamp."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):

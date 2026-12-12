@@ -1,15 +1,17 @@
 """PBKDF2 password hashing, HMAC-SHA256 JWT tokens, and RBAC dependencies (Phase 8)."""
 
 import base64
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import hashlib
 import hmac
 import json
 import secrets
+from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, WebSocket, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -19,6 +21,7 @@ from app.database.session import get_db
 from app.models import User
 
 PBKDF2_ITERATIONS = 200_000
+SESSION_COOKIE_NAME = "ss_access_token"
 
 
 def hash_password(password: str) -> str:
@@ -59,7 +62,7 @@ def _b64url_decode(val: str) -> bytes:
 def create_access_token(user_id: UUID, email: str, role_name: str) -> str:
     """Sign a compact HS256 JWT token."""
     settings = get_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     exp = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
     payload = _b64url_encode(
@@ -92,7 +95,7 @@ def decode_access_token(token: str) -> dict:
         if not hmac.compare_digest(_b64url_decode(sig_b64), expected_sig):
             raise ValueError("Invalid token signature")
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-        if int(payload.get("exp", 0)) < int(datetime.now(timezone.utc).timestamp()):
+        if int(payload.get("exp", 0)) < int(datetime.now(UTC).timestamp()):
             raise ValueError("Token expired")
         return payload
     except Exception as exc:
@@ -114,32 +117,27 @@ class AuthenticatedActor:
     is_authenticated: bool
 
 
-async def get_optional_actor(
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-) -> AuthenticatedActor:
-    """Resolve bearer JWT if provided; enforce AUTH_REQUIRED when configured."""
-    settings = get_settings()
-    auth_header = request.headers.get("Authorization", "")
-    token: str | None = None
+def _extract_token(
+    headers: Mapping[str, str],
+    cookies: Mapping[str, str],
+    query_token: str | None = None,
+) -> str | None:
+    """Resolve JWT from Authorization Bearer header, HttpOnly session cookie, or query fallback."""
+    auth_header = headers.get("Authorization") or headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
-        token = auth_header[7:].strip()
+        tok = auth_header[7:].strip()
+        if tok:
+            return tok
+    cookie_tok = cookies.get(SESSION_COOKIE_NAME)
+    if cookie_tok:
+        return cookie_tok.strip()
+    if query_token:
+        return query_token.strip()
+    return None
 
-    if not token:
-        if settings.AUTH_REQUIRED:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return AuthenticatedActor(
-            user_id=None,
-            email="dev-operator@local",
-            full_name="Development Operator",
-            role="admin",
-            is_authenticated=False,
-        )
 
+async def resolve_actor_from_token(token: str, db: AsyncSession) -> AuthenticatedActor:
+    """Decode and validate an active database user from a JWT."""
     claims = decode_access_token(token)
     user_id = UUID(claims["sub"])
     res = await db.execute(
@@ -159,6 +157,61 @@ async def get_optional_actor(
         role=user.role.name,
         is_authenticated=True,
     )
+
+
+def _dev_operator_actor() -> AuthenticatedActor:
+    return AuthenticatedActor(
+        user_id=None,
+        email="dev-operator@local",
+        full_name="Development Operator",
+        role="admin",
+        is_authenticated=False,
+    )
+
+
+async def get_optional_actor(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> AuthenticatedActor:
+    """Resolve bearer/cookie JWT if provided; enforce AUTH_REQUIRED when configured."""
+    settings = get_settings()
+    token = _extract_token(request.headers, request.cookies)
+
+    if not token:
+        if settings.AUTH_REQUIRED:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return _dev_operator_actor()
+
+    return await resolve_actor_from_token(token, db)
+
+
+async def get_ws_actor(websocket: WebSocket, db: AsyncSession) -> AuthenticatedActor:
+    """Authenticate WebSocket connection via HttpOnly cookie, Authorization header, or token param."""
+    settings = get_settings()
+    token = _extract_token(
+        websocket.headers,
+        websocket.cookies,
+        websocket.query_params.get("token"),
+    )
+    if not token:
+        if settings.AUTH_REQUIRED:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+            )
+        return _dev_operator_actor()
+    return await resolve_actor_from_token(token, db)
+
+
+def audit_actor_fields(actor: AuthenticatedActor | None) -> dict[str, Any]:
+    """Return consistent (actor_id, actor_label) kwargs for AuditLog rows."""
+    if actor is None:
+        return {"actor_id": None, "actor_label": "system-operator"}
+    return {"actor_id": actor.user_id, "actor_label": actor.email}
 
 
 def require_roles(*allowed_roles: str):

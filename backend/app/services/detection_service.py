@@ -1,7 +1,7 @@
 """Object detection orchestration, bounding-box rendering, and DB persistence (Phase 3)."""
 
 import asyncio
-from datetime import timedelta, timezone
+from datetime import timedelta, UTC
 from pathlib import Path
 import time
 from uuid import UUID
@@ -204,7 +204,7 @@ async def detect_objects_in_video(
 
     base_ts = video.recorded_at or video.uploaded_at or utc_now()
     if base_ts.tzinfo is None:
-        base_ts = base_ts.replace(tzinfo=timezone.utc)
+        base_ts = base_ts.replace(tzinfo=UTC)
 
     await db.execute(delete(Detection).where(Detection.video_id == video.id))
 

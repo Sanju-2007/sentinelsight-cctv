@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 from httpx import AsyncClient
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
+from app.models import AuditLog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.providers.detectors import DetectionBox, DetectorHealth, RTDetrV2Detector
 from app.services.detection_service import detection_manager
 
@@ -43,7 +46,9 @@ class BenchFixtureDetector:
 
 
 @pytest.mark.asyncio
-async def test_auth_bootstrap_login_and_rbac_enforcement(client: AsyncClient) -> None:
+async def test_auth_bootstrap_login_and_rbac_enforcement(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
     """Enforce 401 when unauthenticated and 403 when viewer attempts privileged actions."""
     settings = get_settings()
     orig_auth = settings.AUTH_REQUIRED
@@ -149,9 +154,75 @@ async def test_auth_bootstrap_login_and_rbac_enforcement(client: AsyncClient) ->
             },
         )
         assert cam_ok.status_code == 201
+
+        # Verify real actor attribution on AuditLog & RBAC on previously open endpoints
+        audit_cam = (
+            await db_session.execute(
+                select(AuditLog).where(AuditLog.action == "camera.created")
+            )
+        ).scalar_one()
+        assert audit_cam.actor_label == "admin@store.local"
+        assert audit_cam.actor_id is not None
+
+        assert (
+            await client.post(
+                "/api/v1/nlp/interpret",
+                headers=viewer_headers,
+                json={"prompt": "Alert me if suspicious", "save_as_draft": False},
+            )
+        ).status_code == 403
+        assert (
+            await client.post("/api/v1/models/detector/load", headers=viewer_headers)
+        ).status_code == 403
+        # HttpOnly session cookie set by login authenticates cookie-only requests cleanly and logout clears it
+        assert "ss_access_token" in login_resp.cookies
+        client.cookies.clear()
+        assert (await client.get("/api/v1/videos")).status_code == 401
+
+        login2 = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "viewer@store.local", "password": "ViewerPassword!123"},
+        )
+        assert login2.status_code == 200
+        assert (await client.get("/api/v1/videos")).status_code == 200
+
+        logout_resp = await client.post("/api/v1/auth/logout")
+        assert logout_resp.status_code == 204
+        assert "Max-Age=0" in logout_resp.headers.get("set-cookie", "")
+        assert (await client.get("/api/v1/videos")).status_code == 401
     finally:
         settings.AUTH_REQUIRED = orig_auth
         settings.EVIDENCE_RETENTION_DAYS = 30
+
+
+def test_production_config_rejects_insecure_defaults() -> None:
+    """Production/staging settings must refuse default SECRET_KEY, disabled auth, or DEBUG=true."""
+    with pytest.raises(ValueError, match="SECRET_KEY"):
+        Settings(APP_ENV="production", AUTH_REQUIRED=True, DEBUG=False)
+
+    with pytest.raises(ValueError, match="AUTH_REQUIRED"):
+        Settings(
+            APP_ENV="production",
+            SECRET_KEY="A" * 40,
+            AUTH_REQUIRED=False,
+            DEBUG=False,
+        )
+
+    with pytest.raises(ValueError, match="DEBUG"):
+        Settings(
+            APP_ENV="production",
+            SECRET_KEY="A" * 40,
+            AUTH_REQUIRED=True,
+            DEBUG=True,
+        )
+
+    valid_prod = Settings(
+        APP_ENV="production",
+        SECRET_KEY="S" * 40,
+        AUTH_REQUIRED=True,
+        DEBUG=False,
+    )
+    assert valid_prod.AUTH_REQUIRED is True
 
 
 @pytest.mark.asyncio
@@ -175,3 +246,39 @@ async def test_pipeline_benchmark_endpoint_and_503_guard(client: AsyncClient) ->
         assert data["avg_detector_latency_ms"] >= 0
     finally:
         detection_manager.set_provider(original)
+
+
+@pytest.mark.asyncio
+async def test_runtime_settings_persist_to_postgres(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """PATCH /api/v1/system/settings persists to system_settings and hydrates fresh Settings."""
+    from app.models import SystemSetting
+    from app.services.system_service import load_persisted_runtime_settings
+
+    settings = get_settings()
+    orig_retention = settings.EVIDENCE_RETENTION_DAYS
+    try:
+        patch_resp = await client.patch(
+            "/api/v1/system/settings",
+            json={"evidence_retention_days": 45},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["evidence_retention_days"] == 45
+
+        row = (
+            await db_session.execute(
+                select(SystemSetting).where(SystemSetting.setting_key == "runtime_config")
+            )
+        ).scalar_one_or_none()
+        assert row is not None
+        assert row.config["evidence_retention_days"] == 45
+
+        fresh_settings = Settings()
+        assert fresh_settings.EVIDENCE_RETENTION_DAYS == 30
+        loaded = await load_persisted_runtime_settings(db_session, fresh_settings)
+        assert loaded == {"evidence_retention_days": 45}
+        assert fresh_settings.EVIDENCE_RETENTION_DAYS == 45
+    finally:
+        settings.EVIDENCE_RETENTION_DAYS = orig_retention
+

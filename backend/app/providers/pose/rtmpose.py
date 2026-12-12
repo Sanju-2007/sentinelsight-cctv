@@ -131,6 +131,16 @@ class RTMPoseOnnxProvider:
             if len(keypoints) > 10 and keypoints[10][2] >= self.keypoint_threshold
             else None
         )
+        left_hip = (
+            (keypoints[11][0], keypoints[11][1])
+            if len(keypoints) > 11 and keypoints[11][2] >= self.keypoint_threshold
+            else None
+        )
+        right_hip = (
+            (keypoints[12][0], keypoints[12][1])
+            if len(keypoints) > 12 and keypoints[12][2] >= self.keypoint_threshold
+            else None
+        )
         aspect = round(crop_w / max(crop_h, 1.0), 3)
         return PoseKeypoints(
             keypoints_xyc=tuple(keypoints),
@@ -138,4 +148,6 @@ class RTMPoseOnnxProvider:
             right_wrist_xy=right_wrist,
             torso_aspect_ratio=aspect,
             model_version=self.version,
+            left_hip_xy=left_hip,
+            right_hip_xy=right_hip,
         )

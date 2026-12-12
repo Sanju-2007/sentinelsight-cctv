@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, require_roles
 from app.database.session import get_db
 from app.schemas.detection import DetectionRecordResponse
 from app.services import detection_service
@@ -19,6 +20,7 @@ async def query_detections(
     class_name: str | None = Query(default=None),
     min_confidence: float | None = Query(default=None, ge=0.0, le=1.0),
     limit: int = Query(default=200, ge=1, le=1000),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[DetectionRecordResponse]:
     """Query persisted object detections filtered by camera, video, class, or confidence."""

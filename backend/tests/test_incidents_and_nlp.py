@@ -1,6 +1,6 @@
 """Tests for Phase 6 incident/evidence management and Phase 7 schema-validated NLP."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import Any
 
@@ -117,11 +117,11 @@ def test_schedule_overnight_window_asia_kolkata() -> None:
     schedule = {"start": "22:00", "end": "06:00", "timezone": "Asia/Kolkata"}
     # 17:00 UTC == 22:30 IST -> inside window
     assert is_timestamp_in_schedule(
-        datetime(2026, 12, 10, 17, 0, tzinfo=timezone.utc), schedule
+        datetime(2026, 12, 10, 17, 0, tzinfo=UTC), schedule
     ) is True
     # 08:00 UTC == 13:30 IST -> outside window
     assert is_timestamp_in_schedule(
-        datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc), schedule
+        datetime(2026, 12, 10, 8, 0, tzinfo=UTC), schedule
     ) is False
 
 
@@ -243,7 +243,7 @@ async def test_incident_generation_dedup_evidence_review_and_purge(
                 select(EvidenceAsset).where(EvidenceAsset.id == snap_asset["id"])
             )
         ).scalar_one()
-        asset_row.retention_until = datetime.now(timezone.utc) - timedelta(days=1)
+        asset_row.retention_until = datetime.now(UTC) - timedelta(days=1)
         await db_session.commit()
 
         purge_resp = await client.post("/api/v1/incidents/retention/purge")
@@ -465,3 +465,46 @@ async def test_custom_nlp_pocket_and_suspicious_rules_trigger_live_video_alerts(
         await client.delete(f"/api/v1/videos/{vid_id}")
     finally:
         detection_manager.set_provider(original_det)
+
+
+def test_smart_rule_watched_objects_and_keyword_filters() -> None:
+    """Fix #12: Smart Rule conditions strictly filter watched_objects and custom keywords."""
+    from types import SimpleNamespace
+    from app.services.event_engine import select_matching_active_rule
+
+    backpack_rule = SimpleNamespace(
+        rule_name="Unattended Backpack Alert",
+        event_type="unattended_object",
+        camera_id=None,
+        zone_id=None,
+        schedule=None,
+        conditions={"watched_objects": ["BACKPACK"], "keywords": ["object"]},
+    )
+    now = datetime.now(UTC)
+
+    # Box must NOT match a rule scoped specifically to BACKPACK
+    assert (
+        select_matching_active_rule(
+            [backpack_rule],
+            rule_event_type="unattended_object",
+            camera_id=None,
+            zone_id=None,
+            event_ts=now,
+            evidence_objects=("BOX",),
+            evidence_summary="BOX remained stationary without an adjacent person.",
+        )
+        is None
+    )
+
+    # Backpack DOES match
+    matched = select_matching_active_rule(
+        [backpack_rule],
+        rule_event_type="unattended_object",
+        camera_id=None,
+        zone_id=None,
+        event_ts=now,
+        evidence_objects=("BACKPACK",),
+        evidence_summary="BACKPACK remained stationary without an adjacent person.",
+    )
+    assert matched is backpack_rule
+

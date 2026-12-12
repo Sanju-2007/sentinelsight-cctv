@@ -6,6 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.database.base import utc_now
 from app.models import AuditLog, Camera, CameraZone, MonitoringRule
 from app.schemas.rule_nlp import MonitoringRuleCreate, MonitoringRuleUpdate
@@ -31,7 +32,9 @@ async def get_rule_or_404(db: AsyncSession, rule_id: UUID) -> MonitoringRule:
 
 
 async def create_draft_rule(
-    db: AsyncSession, payload: MonitoringRuleCreate
+    db: AsyncSession,
+    payload: MonitoringRuleCreate,
+    actor: AuthenticatedActor | None = None,
 ) -> MonitoringRule:
     """Create a monitoring rule in 'draft' status (never activated automatically)."""
     if payload.camera_id is not None:
@@ -73,7 +76,7 @@ async def create_draft_rule(
     await db.flush()
     db.add(
         AuditLog(
-            actor_label="administrator",
+            **audit_actor_fields(actor),
             action="rule.draft_created",
             resource_type="monitoring_rule",
             resource_id=str(rule.id),
@@ -85,14 +88,16 @@ async def create_draft_rule(
     return rule
 
 
-async def activate_rule(db: AsyncSession, rule_id: UUID) -> MonitoringRule:
+async def activate_rule(
+    db: AsyncSession, rule_id: UUID, actor: AuthenticatedActor | None = None
+) -> MonitoringRule:
     """Explicit administrator approval required before a rule becomes active."""
     rule = await get_rule_or_404(db, rule_id)
     rule.status = "active"
     rule.approved_at = utc_now()
     db.add(
         AuditLog(
-            actor_label="administrator",
+            **audit_actor_fields(actor),
             action="rule.activated",
             resource_type="monitoring_rule",
             resource_id=str(rule.id),
@@ -105,7 +110,10 @@ async def activate_rule(db: AsyncSession, rule_id: UUID) -> MonitoringRule:
 
 
 async def update_rule(
-    db: AsyncSession, rule_id: UUID, payload: MonitoringRuleUpdate
+    db: AsyncSession,
+    rule_id: UUID,
+    payload: MonitoringRuleUpdate,
+    actor: AuthenticatedActor | None = None,
 ) -> MonitoringRule:
     rule = await get_rule_or_404(db, rule_id)
     data = payload.model_dump(exclude_unset=True)
@@ -117,7 +125,7 @@ async def update_rule(
     rule.rule_version += 1
     db.add(
         AuditLog(
-            actor_label="administrator",
+            **audit_actor_fields(actor),
             action="rule.updated",
             resource_type="monitoring_rule",
             resource_id=str(rule.id),
@@ -129,13 +137,15 @@ async def update_rule(
     return rule
 
 
-async def delete_rule(db: AsyncSession, rule_id: UUID) -> None:
+async def delete_rule(
+    db: AsyncSession, rule_id: UUID, actor: AuthenticatedActor | None = None
+) -> None:
     rule = await get_rule_or_404(db, rule_id)
     name = rule.rule_name
     await db.delete(rule)
     db.add(
         AuditLog(
-            actor_label="administrator",
+            **audit_actor_fields(actor),
             action="rule.deleted",
             resource_type="monitoring_rule",
             resource_id=str(rule_id),

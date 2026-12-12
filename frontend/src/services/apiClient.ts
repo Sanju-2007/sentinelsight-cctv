@@ -60,6 +60,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
   const token = getAuthToken();
   const response = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
     headers: {
       ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -306,6 +307,7 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify({ email, password }),
     }),
+  logout: () => requestJson<void>("/auth/logout", { method: "POST" }),
   getSystemSettings: () => requestJson<SystemSettings>("/system/settings"),
   updateSystemSettings: (
     payload: Partial<

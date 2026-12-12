@@ -113,12 +113,60 @@ const mockVideo = {
   thumbnail_url: "/api/v1/videos/22222222-2222-2222-2222-222222222222/thumbnail",
 };
 
+const mockIncidentSummary = {
+  id: "33333333-3333-3333-3333-333333333333",
+  incident_code: "INC-20261212-AB12CD",
+  event_category: "possible_item_concealment",
+  camera_id: mockCamera.id,
+  video_id: mockVideo.id,
+  track_id: "44444444-4444-4444-4444-444444444444",
+  track_label: "Person #101",
+  rule_id: "55555555-5555-5555-5555-555555555555",
+  state: "candidate",
+  review_status: "pending_review",
+  verification_status: "checkout_verification_unavailable",
+  evidence_summary: "Person #101 moved PRODUCT toward pocket area.",
+  uncertainty_notes: "Requires human verification.",
+  started_at: "2026-12-10T06:00:01Z",
+  ended_at: "2026-12-10T06:00:04Z",
+  thumbnail_url: "/api/v1/evidence/snap-1/file",
+  clip_url: "/api/v1/evidence/clip-1/file",
+  created_at: "2026-12-10T06:00:05Z",
+};
+
+const mockRule = {
+  id: "55555555-5555-5555-5555-555555555555",
+  rule_name: "Possible Item / Pocket Concealment",
+  description: "Alert if someone puts an item in their pocket.",
+  event_type: "possible_item_concealment",
+  target: "person",
+  camera_id: null,
+  zone_id: null,
+  schedule: { start: "00:00", end: "23:59", timezone: "Asia/Kolkata" },
+  conditions: { require_temporal_confirmation: true, watched_objects: [], keywords: ["pocket"] },
+  notification_enabled: true,
+  human_review_required: true,
+  status: "draft",
+  rule_version: 1,
+  source_prompt: "Alert me if someone puts an item in their pocket.",
+  approved_by: null,
+  approved_at: null,
+  created_at: "2026-12-10T06:00:00Z",
+};
+
+let currentIncidentStatus = "pending_review";
+let currentRuleStatus = "draft";
+
 describe("SentinelSight Phase 1 & 2 Dashboard", () => {
   beforeEach(() => {
+    window.location.hash = "";
+    currentIncidentStatus = "pending_review";
+    currentRuleStatus = "draft";
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
         if (url.endsWith("/models/health")) {
           return new Response(
             JSON.stringify({
@@ -266,11 +314,120 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
         if (url.includes("/tracks")) {
           return new Response(JSON.stringify([]), { status: 200 });
         }
+        if (url.includes(`/incidents/${mockIncidentSummary.id}/dismiss`) && method === "POST") {
+          currentIncidentStatus = "dismissed";
+          return new Response(
+            JSON.stringify({
+              ...mockIncidentSummary,
+              review_status: "dismissed",
+              state: "cancelled",
+              rule_version: 1,
+              model_version: "PekingU/rtdetr_v2_r18vd",
+              confidence_breakdown: { person_detector_avg: 0.91, experimental: true },
+              observations: [],
+              evidence_assets: [],
+              reviews: [
+                {
+                  id: "rev-1",
+                  reviewer_id: null,
+                  action: "dismissed",
+                  notes: "False alert - customer phone.",
+                  reviewed_at: "2026-12-10T06:02:00Z",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith(`/incidents/${mockIncidentSummary.id}`)) {
+          return new Response(
+            JSON.stringify({
+              ...mockIncidentSummary,
+              review_status: currentIncidentStatus,
+              rule_version: 1,
+              model_version: "PekingU/rtdetr_v2_r18vd",
+              confidence_breakdown: { person_detector_avg: 0.91, experimental: true },
+              observations: [
+                {
+                  id: "obs-1",
+                  observation_type: "temporal_state",
+                  label: "STATE_4_ITEM_AT_POCKET_TORSO",
+                  confidence: 0.91,
+                  observed_at: "2026-12-10T06:00:02Z",
+                  payload: {},
+                },
+              ],
+              evidence_assets: [],
+              reviews: [],
+            }),
+            { status: 200 }
+          );
+        }
         if (url.endsWith("/incidents")) {
-          return new Response(JSON.stringify([]), { status: 200 });
+          return new Response(
+            JSON.stringify([
+              { ...mockIncidentSummary, review_status: currentIncidentStatus },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/nlp/interpret") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              original_prompt: "Alert me if someone puts an item in their pocket.",
+              intent: "create_monitoring_rule",
+              interpreter_mode: "deterministic_fallback",
+              is_valid: true,
+              validation_messages: [],
+              requires_admin_approval: true,
+              proposed_rule: {
+                rule_name: mockRule.rule_name,
+                description: mockRule.description,
+                event_type: mockRule.event_type,
+                target: "person",
+                camera_code: null,
+                zone_id: null,
+                schedule: mockRule.schedule,
+                conditions: mockRule.conditions,
+                notification_enabled: true,
+                human_review_required: true,
+              },
+              draft_rule: { ...mockRule, status: currentRuleStatus },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith(`/rules/${mockRule.id}/activate`) && method === "POST") {
+          currentRuleStatus = "active";
+          return new Response(
+            JSON.stringify({ ...mockRule, status: "active" }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/nlp/search") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              original_query: "Show all possible concealment events today.",
+              interpreter_mode: "deterministic_fallback",
+              parsed_filters: {
+                event_category: "possible_item_concealment",
+                camera_code: null,
+                review_status: null,
+                start_utc: null,
+                end_utc: null,
+                keywords: [],
+              },
+              total_matches: 1,
+              incidents: [mockIncidentSummary],
+            }),
+            { status: 200 }
+          );
         }
         if (url.endsWith("/rules")) {
-          return new Response(JSON.stringify([]), { status: 200 });
+          return new Response(
+            JSON.stringify([{ ...mockRule, status: currentRuleStatus }]),
+            { status: 200 }
+          );
         }
         if (url.endsWith("/notifications")) {
           return new Response(JSON.stringify([]), { status: 200 });
@@ -384,6 +541,85 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("heading", { name: /Video Analysis Engine/i })
+    ).toBeInTheDocument();
+  });
+
+  it("supports URL hash routing, direct deep links, and hashchange history sync", async () => {
+    window.location.hash = "#nlp";
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: /Smart Rules & Search/i })
+    ).toBeInTheDocument();
+
+    const camerasNav = screen.getAllByRole("link", { name: /^Cameras$/i })[0];
+    fireEvent.click(camerasNav);
+    expect(window.location.hash).toBe("#cameras");
+    expect(
+      screen.getByRole("heading", { name: /Camera Management/i })
+    ).toBeInTheDocument();
+
+    window.location.hash = "#incidents";
+    fireEvent(window, new HashChangeEvent("hashchange"));
+    expect(
+      await screen.findByRole("heading", { name: /Alerts & Review/i })
+    ).toBeInTheDocument();
+  });
+
+  it("supports reviewing and dismissing an incident on IncidentsPage", async () => {
+    window.location.hash = "#incidents";
+    render(<App />);
+
+    expect(
+      await screen.findByText("INC-20261212-AB12CD")
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Verification: checkout_verification_unavailable/i)
+    ).toBeInTheDocument();
+
+    const notesBox = screen.getByLabelText("Reviewer Notes");
+    fireEvent.change(notesBox, {
+      target: { value: "False alert - customer phone." },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Dismiss False Alert/i })
+    );
+
+    expect(await screen.findByText(/False alert - customer phone\./i)).toBeInTheDocument();
+  });
+
+  it("supports drafting, activating a Smart Rule, and searching past alerts on NlpAssistantPage", async () => {
+    window.location.hash = "#nlp";
+    render(<App />);
+
+    const promptInput = await screen.findByLabelText("Describe Your Alert Rule");
+    fireEvent.change(promptInput, {
+      target: { value: "Alert me if someone puts an item in their pocket." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Preview Rule/i }));
+
+    expect(
+      await screen.findByText(/Rule Preview: Possible Item \/ Pocket Concealment/i)
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Approve & Turn On Rule/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: /Approve & Turn On Rule/i })
+      ).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Search Past Alerts/i }));
+    const searchInput = screen.getByLabelText("Search alerts");
+    fireEvent.change(searchInput, {
+      target: { value: "Show all possible concealment events today." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Find Alerts/i }));
+
+    expect(
+      await screen.findByText("INC-20261212-AB12CD")
     ).toBeInTheDocument();
   });
 });

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields, require_roles
 from app.core.config import REPO_ROOT
 from app.database.session import get_db
 from app.models import AuditLog, ModelRegistry
@@ -37,6 +38,7 @@ class BenchmarkRequest(BaseModel):
 
 @router.get("", response_model=list[ModelRegistryItem])
 async def list_registered_models(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[ModelRegistryItem]:
     """Ensure active detector, tracker, pose, and action metadata are synced and list model registry."""
@@ -48,7 +50,9 @@ async def list_registered_models(
 
 
 @router.get("/health", response_model=DetectorHealthResponse)
-async def get_detector_health() -> DetectorHealthResponse:
+async def get_detector_health(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+) -> DetectorHealthResponse:
     """Return live status, latency, device, and license of the configured detector."""
     h = detection_manager.health()
     return DetectorHealthResponse(**h.__dict__)
@@ -56,6 +60,7 @@ async def get_detector_health() -> DetectorHealthResponse:
 
 @router.post("/detector/load", response_model=DetectorHealthResponse)
 async def load_detector_weights(
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> DetectorHealthResponse:
     """Load configured object detector weights into memory and sync model_registry."""
@@ -63,7 +68,7 @@ async def load_detector_weights(
     await sync_detector_registry(db)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="model.detector_loaded",
             resource_type="model_registry",
             resource_id=h.version,
@@ -75,7 +80,9 @@ async def load_detector_weights(
 
 
 @router.get("/pose/health", response_model=PoseHealthResponse)
-async def get_pose_health() -> PoseHealthResponse:
+async def get_pose_health(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+) -> PoseHealthResponse:
     """Return status of optional RTMPose ONNX estimator."""
     h = activity_manager.pose_health()
     return PoseHealthResponse(**h.__dict__)
@@ -83,6 +90,7 @@ async def get_pose_health() -> PoseHealthResponse:
 
 @router.post("/pose/load", response_model=PoseHealthResponse)
 async def load_pose_weights(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> PoseHealthResponse:
     """Load configured pose ONNX checkpoint and sync model_registry."""
@@ -92,7 +100,9 @@ async def load_pose_weights(
 
 
 @router.get("/action/health", response_model=ActionModelHealthResponse)
-async def get_action_health() -> ActionModelHealthResponse:
+async def get_action_health(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+) -> ActionModelHealthResponse:
     """Return status and experimental flag of temporal action model."""
     h = activity_manager.action_health()
     return ActionModelHealthResponse(**h.__dict__)
@@ -100,6 +110,7 @@ async def get_action_health() -> ActionModelHealthResponse:
 
 @router.post("/action/load", response_model=ActionModelHealthResponse)
 async def load_action_weights(
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> ActionModelHealthResponse:
     """Load temporal action recognition weights and sync model_registry."""
@@ -107,7 +118,7 @@ async def load_action_weights(
     await sync_activity_models_registry(db)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="model.action_loaded",
             resource_type="model_registry",
             resource_id=h.version,
@@ -125,6 +136,7 @@ async def load_action_weights(
 @router.post("/benchmark")
 async def benchmark_detector_and_tracker(
     payload: BenchmarkRequest | None = None,
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Run reproducible detector + ByteTrack benchmark on recorded or synthetic frames."""
@@ -155,7 +167,7 @@ async def benchmark_detector_and_tracker(
     await sync_tracker_registry(db)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="model.benchmark_executed",
             resource_type="model_registry",
             details=report.to_dict(),

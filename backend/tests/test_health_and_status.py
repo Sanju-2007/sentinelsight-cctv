@@ -48,3 +48,33 @@ async def test_overview_endpoint_returns_zero_counts_initially(client: AsyncClie
     assert data["active_tracks"] == 0
     assert data["events_requiring_review"] == 0
     assert data["cameras"] == []
+
+
+@pytest.mark.asyncio
+async def test_storage_and_cache_abstractions() -> None:
+    """StorageManager and TransientStateManager handle local, Redis fallback, and missing MinIO."""
+    from app.core.config import Settings
+    from app.services.cache_service import InMemoryStateStore
+    from app.services.storage_service import storage_manager
+
+    store = InMemoryStateStore()
+    store.set_json("k1", {"value": 42}, ttl_seconds=60)
+    assert store.get_json("k1") == {"value": 42}
+    store.delete("k1")
+    assert store.get_json("k1") is None
+
+    store.set_json("soon", {"value": 99}, ttl_seconds=1)
+    with store._lock:
+        _, payload = store._items["soon"]
+        store._items["soon"] = (0.0, payload)
+    assert store.get_json("soon") is None
+
+    ok, detail = storage_manager.get_backend(Settings()).health_check()
+    assert ok is True
+    assert "storage writable" in detail
+
+    with pytest.raises(RuntimeError):
+        storage_manager.get_backend(
+            Settings(STORAGE_BACKEND="minio", MINIO_ENDPOINT="")
+        )
+

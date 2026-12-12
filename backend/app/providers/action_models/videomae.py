@@ -2,8 +2,8 @@
 
 import json
 import os
-from pathlib import Path
 import time
+from typing import Any
 
 import cv2
 import numpy as np
@@ -59,9 +59,9 @@ class VideoMAEActionProvider:
         self.confidence_threshold = confidence_threshold
 
         self._observable_actions, self._generic_map = load_action_mapping()
-        self._processor = None
-        self._model = None
-        self._torch = None
+        self._processor: Any = None
+        self._model: Any = None
+        self._torch: Any = None
         self._status: str = "not_loaded"
         self._avg_latency_ms: float | None = None
         self._detail: str = (
@@ -89,6 +89,7 @@ class VideoMAEActionProvider:
             import torch
             from transformers import VideoMAEForVideoClassification
 
+            ProcessorCls: Any
             try:
                 from transformers import VideoMAEImageProcessorPil as ProcessorCls
             except ImportError:
@@ -102,7 +103,7 @@ class VideoMAEActionProvider:
             self._torch = torch
             self.active_device = self._resolve_device(torch)
             processor = ProcessorCls.from_pretrained(self.version)
-            model = VideoMAEForVideoClassification.from_pretrained(self.version)
+            model: Any = VideoMAEForVideoClassification.from_pretrained(self.version)
             model.to(self.active_device)
             model.eval()
             self._processor = processor
@@ -196,7 +197,7 @@ class VideoMAEActionProvider:
         )
 
         predictions: list[ActionPrediction] = []
-        for score_t, idx_t in zip(top_scores, top_indices):
+        for score_t, idx_t in zip(top_scores, top_indices, strict=True):
             score = float(score_t)
             if score < self.confidence_threshold:
                 continue

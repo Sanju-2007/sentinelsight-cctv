@@ -157,7 +157,7 @@ class ByteTrackProvider:
         matched_t: set[int] = set()
         matched_d: set[int] = set()
 
-        for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+        for r, c in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
             if iou_matrix[r, c] >= iou_threshold:
                 matches.append((r, c))
                 matched_t.add(r)

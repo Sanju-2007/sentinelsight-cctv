@@ -11,7 +11,7 @@ from app.models.incident import (
     IncidentReview,
     Notification,
 )
-from app.models.rule import ModelRegistry, MonitoringRule
+from app.models.rule import ModelRegistry, MonitoringRule, SystemSetting
 from app.models.tracking import Detection, Track
 from app.models.video import UploadedVideo
 
@@ -23,6 +23,7 @@ __all__ = [
     "CameraZone",
     "MonitoringRule",
     "ModelRegistry",
+    "SystemSetting",
     "Track",
     "Detection",
     "UploadedVideo",

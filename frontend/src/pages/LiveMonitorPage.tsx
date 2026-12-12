@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Camera,
@@ -72,10 +72,10 @@ export function LiveMonitorPage({
   );
   const [streamPlaying, setStreamPlaying] = useState(false);
   const [streamNonce, setStreamNonce] = useState(0);
-  const [liveStatus, setLiveStatus] =
+  const [liveStatusState, setLiveStatusState] =
     useState<VideoLiveTrackingStatus | null>(null);
-  const [videoTracks, setVideoTracks] = useState<TrackRecord[]>([]);
-  const [framesTimeline, setFramesTimeline] =
+  const [videoTracksState, setVideoTracksState] = useState<TrackRecord[]>([]);
+  const [framesTimelineState, setFramesTimelineState] =
     useState<VideoFramesResponse | null>(null);
   const [checkingAlerts, setCheckingAlerts] = useState(false);
   const [alertNotice, setAlertNotice] = useState<string | null>(null);
@@ -87,34 +87,12 @@ export function LiveMonitorPage({
   // Live IP Camera State
   const [camViewMode, setCamViewMode] = useState<"single" | "grid">("single");
   const [selectedCameraId, setSelectedCameraId] = useState<string>("");
-  const [ingestionStatus, setIngestionStatus] =
+  const [ingestionStatusState, setIngestionStatusState] =
     useState<CameraIngestionStatusResponse | null>(null);
   const [probeResult, setProbeResult] =
     useState<CameraConnectionTestResponse | null>(null);
   const [camError, setCamError] = useState<string | null>(null);
   const [camBusy, setCamBusy] = useState(false);
-
-  useEffect(() => {
-    if (!selectedVideoId && videos.length > 0) {
-      setSelectedVideoId(videos[0].id);
-    } else if (
-      selectedVideoId &&
-      !videos.some((v) => v.id === selectedVideoId)
-    ) {
-      setSelectedVideoId(videos[0]?.id ?? "");
-    }
-  }, [videos, selectedVideoId]);
-
-  useEffect(() => {
-    if (!selectedCameraId && cameras.length > 0) {
-      setSelectedCameraId(cameras[0].id);
-    } else if (
-      selectedCameraId &&
-      !cameras.some((c) => c.id === selectedCameraId)
-    ) {
-      setSelectedCameraId(cameras[0]?.id ?? "");
-    }
-  }, [cameras, selectedCameraId]);
 
   const activeVideo =
     videos.find((v) => v.id === selectedVideoId) ?? videos[0] ?? null;
@@ -122,30 +100,37 @@ export function LiveMonitorPage({
   const activeCamera =
     cameras.find((c) => c.id === selectedCameraId) ?? cameras[0] ?? null;
 
+  const videoTracks = useMemo(
+    () => (activeVideoId ? videoTracksState : []),
+    [activeVideoId, videoTracksState]
+  );
+  const framesTimeline = activeVideoId ? framesTimelineState : null;
+  const liveStatus =
+    activeVideoId && liveStatusState?.video_id === activeVideoId
+      ? liveStatusState
+      : null;
+  const ingestionStatus =
+    sourceTab === "cameras" && activeCamera ? ingestionStatusState : null;
+
   // Load saved tracks & thumbnails ONLY when the selected video ID changes (prevents alert-refresh flicker)
   useEffect(() => {
-    if (!activeVideoId) {
-      setVideoTracks([]);
-      setFramesTimeline(null);
-      setLiveStatus(null);
-      return;
-    }
+    if (!activeVideoId) return;
     let cancelled = false;
-    setAlertNotice(null);
     Promise.all([
       apiClient.listTracks(activeVideoId),
       apiClient.getVideoFrames(activeVideoId, 6),
     ])
       .then(([trks, frames]) => {
         if (!cancelled) {
-          setVideoTracks(trks);
-          setFramesTimeline(frames);
+          setAlertNotice(null);
+          setVideoTracksState(trks);
+          setFramesTimelineState(frames);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setVideoTracks([]);
-          setFramesTimeline(null);
+          setVideoTracksState([]);
+          setFramesTimelineState(null);
         }
       });
     return () => {
@@ -155,7 +140,9 @@ export function LiveMonitorPage({
 
   // Keep latest alert refresh callback in a ref so polling interval never restarts
   const onRefreshRef = useRef(onRefreshAlerts ?? onRefresh);
-  onRefreshRef.current = onRefreshAlerts ?? onRefresh;
+  useEffect(() => {
+    onRefreshRef.current = onRefreshAlerts ?? onRefresh;
+  }, [onRefreshAlerts, onRefresh]);
 
   // Poll live tracking movement telemetry & live alerts while MJPEG tracking stream is playing
   useEffect(() => {
@@ -168,7 +155,7 @@ export function LiveMonitorPage({
       try {
         const st = await apiClient.getVideoLiveTrackingStatus(activeVideoId);
         if (!cancelled) {
-          setLiveStatus(st);
+          setLiveStatusState(st);
           if (st.incidents_saved > 0 && !notifiedSaved) {
             notifiedSaved = true;
             setAlertNotice(
@@ -178,7 +165,7 @@ export function LiveMonitorPage({
           }
           if (st.completed && !st.is_playing) {
             const refreshedTracks = await apiClient.listTracks(activeVideoId);
-            if (!cancelled) setVideoTracks(refreshedTracks);
+            if (!cancelled) setVideoTracksState(refreshedTracks);
           }
         }
       } catch {
@@ -261,16 +248,15 @@ export function LiveMonitorPage({
   // Poll camera status when on Live IP Cameras tab
   useEffect(() => {
     if (sourceTab !== "cameras" || !activeCamera) {
-      setIngestionStatus(null);
       return;
     }
     let cancelled = false;
     const fetchStatus = async () => {
       try {
         const res = await apiClient.getCameraIngestionStatus(activeCamera.id);
-        if (!cancelled) setIngestionStatus(res);
+        if (!cancelled) setIngestionStatusState(res);
       } catch {
-        if (!cancelled) setIngestionStatus(null);
+        if (!cancelled) setIngestionStatusState(null);
       }
     };
     void fetchStatus();
@@ -322,7 +308,7 @@ export function LiveMonitorPage({
     try {
       const res = await apiClient.detectVideoIncidents(activeVideo.id, 12, false);
       const refreshed = await apiClient.listTracks(activeVideo.id);
-      setVideoTracks(refreshed);
+      setVideoTracksState(refreshed);
       setAlertNotice(
         res.incidents_created > 0
           ? `Found ${res.incidents_created} alert(s) to review.`
@@ -364,7 +350,7 @@ export function LiveMonitorPage({
         true,
         true
       );
-      setIngestionStatus(res);
+      setIngestionStatusState(res);
       await onRefresh();
     } catch (err) {
       setCamError(err instanceof Error ? err.message : "Unable to start camera");
@@ -379,7 +365,7 @@ export function LiveMonitorPage({
     setCamBusy(true);
     try {
       const res = await apiClient.stopCameraIngestion(activeCamera.id);
-      setIngestionStatus(res);
+      setIngestionStatusState(res);
       await onRefresh();
     } catch (err) {
       setCamError(err instanceof Error ? err.message : "Unable to stop camera");

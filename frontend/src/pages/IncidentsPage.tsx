@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { CheckCircle2, Eye, ShieldAlert, XCircle } from "lucide-react";
 import { StatusPill } from "../components/StatusPill";
 import { apiClient } from "../services/apiClient";
@@ -27,49 +27,49 @@ export function IncidentsPage({
   const [categoryFilter, setCategoryFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [cameraFilter, setCameraFilter] = useState("");
-  const [filteredIncidents, setFilteredIncidents] = useState<IncidentSummary[]>(
-    incidents
-  );
 
   const [selectedId, setSelectedId] = useState<string>("");
-  const [detail, setDetail] = useState<IncidentDetail | null>(null);
+  const [detailState, setDetailState] = useState<IncidentDetail | null>(null);
   const [reviewNotes, setReviewNotes] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const next = incidents.filter((inc) => {
-      if (categoryFilter && inc.event_category !== categoryFilter) return false;
-      if (statusFilter && inc.review_status !== statusFilter) return false;
-      if (cameraFilter && inc.camera_id !== cameraFilter) return false;
-      return true;
-    });
-    setFilteredIncidents(next);
-    if (!selectedId && next.length > 0) {
-      setSelectedId(next[0].id);
-    } else if (selectedId && !next.some((i) => i.id === selectedId)) {
-      setSelectedId(next[0]?.id ?? "");
+  const filteredIncidents = useMemo(
+    () =>
+      incidents.filter((inc) => {
+        if (categoryFilter && inc.event_category !== categoryFilter) return false;
+        if (statusFilter && inc.review_status !== statusFilter) return false;
+        if (cameraFilter && inc.camera_id !== cameraFilter) return false;
+        return true;
+      }),
+    [incidents, categoryFilter, statusFilter, cameraFilter]
+  );
+
+  const activeSelectedId = useMemo(() => {
+    if (selectedId && filteredIncidents.some((i) => i.id === selectedId)) {
+      return selectedId;
     }
-  }, [incidents, categoryFilter, statusFilter, cameraFilter, selectedId]);
+    return filteredIncidents[0]?.id ?? "";
+  }, [selectedId, filteredIncidents]);
+
+  const detail =
+    activeSelectedId && detailState?.id === activeSelectedId ? detailState : null;
 
   useEffect(() => {
-    if (!selectedId) {
-      setDetail(null);
-      return;
-    }
+    if (!activeSelectedId) return;
     let cancelled = false;
     apiClient
-      .getIncidentDetail(selectedId)
+      .getIncidentDetail(activeSelectedId)
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (!cancelled) setDetailState(res);
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
+        if (!cancelled) setDetailState(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [activeSelectedId]);
 
   const handleReviewAction = async (
     action: "reviewed" | "escalated" | "needs_investigation" | "dismissed"
@@ -82,7 +82,7 @@ export function IncidentsPage({
         action === "dismissed"
           ? await apiClient.dismissIncident(detail.id, reviewNotes)
           : await apiClient.reviewIncident(detail.id, action, reviewNotes);
-      setDetail(updated);
+      setDetailState(updated);
       setReviewNotes("");
       await onRefresh();
     } catch (err) {
