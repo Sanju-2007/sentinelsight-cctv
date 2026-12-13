@@ -1,12 +1,11 @@
 """Benchmarking utility comparing detector and tracker latency/throughput (Phase 9)."""
 
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-import time
 
 import cv2
 import numpy as np
-
 from app.providers.detectors.base import ObjectDetectorProvider
 from app.providers.trackers.base import ObjectTrackerProvider
 

@@ -1,5 +1,6 @@
 import type {
   ActionModelHealthResponse,
+  AuditSummaryItem,
   AuthStatusResponse,
   AuthTokenResponse,
   BenchmarkReport,
@@ -250,11 +251,19 @@ export const apiClient = {
     camera_id?: string;
     event_category?: string;
     review_status?: string;
+    start_time?: string;
+    end_time?: string;
+    limit?: number;
+    offset?: number;
   }) => {
     const params = new URLSearchParams();
     if (filters?.camera_id) params.set("camera_id", filters.camera_id);
     if (filters?.event_category) params.set("event_category", filters.event_category);
     if (filters?.review_status) params.set("review_status", filters.review_status);
+    if (filters?.start_time) params.set("start_time", filters.start_time);
+    if (filters?.end_time) params.set("end_time", filters.end_time);
+    if (filters?.limit !== undefined) params.set("limit", String(filters.limit));
+    if (filters?.offset !== undefined) params.set("offset", String(filters.offset));
     const qs = params.toString();
     return requestJson<IncidentSummary[]>(qs ? `/incidents?${qs}` : "/incidents");
   },
@@ -335,6 +344,22 @@ export const apiClient = {
     requestJson<{ purged_assets: number }>("/incidents/retention/purge", {
       method: "POST",
     }),
+  listAuditLogs: (filters?: {
+    action_prefix?: string;
+    resource_type?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const params = new URLSearchParams();
+    if (filters?.action_prefix) params.set("action_prefix", filters.action_prefix);
+    if (filters?.resource_type) params.set("resource_type", filters.resource_type);
+    if (filters?.limit !== undefined) params.set("limit", String(filters.limit));
+    if (filters?.offset !== undefined) params.set("offset", String(filters.offset));
+    const qs = params.toString();
+    return requestJson<AuditSummaryItem[]>(
+      qs ? `/system/audit-logs?${qs}` : "/system/audit-logs"
+    );
+  },
   runModelBenchmark: (videoId?: string, maxFrames = 8) =>
     requestJson<BenchmarkReport>("/models/benchmark", {
       method: "POST",

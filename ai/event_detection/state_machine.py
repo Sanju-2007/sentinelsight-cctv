@@ -4,8 +4,8 @@ Separates observable spatio-temporal / model-derived activities from candidate
 incident conclusions and explicitly flags experimental predictions.
 """
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 
 
 def point_in_polygon(px: float, py: float, polygon: list[list[float]]) -> bool:
@@ -111,6 +111,7 @@ class _TrackTemporalState:
     shelf_frames: int = 0
     near_product_frames: int = 0
     near_bag_frames: int = 0
+    item_bag_overlap_frames: int = 0
     item_disappeared_frames: int = 0
     item_in_torso_frames: int = 0
     wrist_pocket_frames: int = 0
@@ -294,21 +295,42 @@ class TemporalActivityStateMachine:
                             st.stages.append("STATE_4_ITEM_AT_POCKET_TORSO")
                         break
             elif st.near_product_frames >= 1:
-                # Item previously handled/nearby left camera view; corroborate before flagging concealment
-                st.item_disappeared_frames += 1
-                if (
-                    st.item_disappeared_frames >= 2
-                    and (st.item_in_torso_frames >= 1 or st.wrist_pocket_frames >= 1)
-                    and "STATE_4_ITEM_OCCLUDED_OR_POCKETED" not in st.stages
-                ):
-                    st.stages.append("STATE_4_ITEM_OCCLUDED_OR_POCKETED")
-                    st.concealment_state = "POTENTIAL_ITEM_MOVEMENT"
+                # If the handled object class is still visible on a table/floor elsewhere in the scene,
+                # the person simply put it down rather than concealing it in a pocket.
+                item_still_visible = st.last_item_class is not None and any(
+                    obj.class_name == st.last_item_class for obj in objects
+                )
+                if item_still_visible:
+                    st.item_disappeared_frames = 0
+                else:
+                    # Item previously handled/nearby left camera view; corroborate before flagging concealment
+                    st.item_disappeared_frames += 1
+                    if (
+                        st.item_disappeared_frames >= 2
+                        and (st.item_in_torso_frames >= 1 or st.wrist_pocket_frames >= 1)
+                        and "STATE_4_ITEM_OCCLUDED_OR_POCKETED" not in st.stages
+                    ):
+                        st.stages.append("STATE_4_ITEM_OCCLUDED_OR_POCKETED")
+                        st.concealment_state = "POTENTIAL_ITEM_MOVEMENT"
 
             if near_bag:
                 st.near_bag_frames += 1
                 for bag in nearby_bags:
                     st.involved_objects.add(bag.class_name)
-                if st.near_product_frames > 0 and "STATE_4_BAG_PROXIMITY_OBSERVED" not in st.stages:
+                bag_overlapped = any(
+                    _bbox_overlaps(item.bbox_xyxy, bag.bbox_xyxy)
+                    or _distance(_bbox_center(item.bbox_xyxy), _bbox_center(bag.bbox_xyxy))
+                    <= 0.10 * self.diag
+                    for item in nearby_items
+                    for bag in nearby_bags
+                )
+                if bag_overlapped:
+                    st.item_bag_overlap_frames += 1
+                if (
+                    (bag_overlapped or st.item_disappeared_frames >= 2)
+                    and st.near_product_frames > 0
+                    and "STATE_4_BAG_PROXIMITY_OBSERVED" not in st.stages
+                ):
                     st.stages.append("STATE_4_BAG_PROXIMITY_OBSERVED")
                     st.concealment_state = "POTENTIAL_ITEM_MOVEMENT"
 
@@ -420,31 +442,31 @@ class TemporalActivityStateMachine:
                     )
                 )
 
-            # 3. Multi-stage item interaction corroborated with bag OR torso/pose-confirmed pocket cue
+            # 3. Multi-stage item interaction corroborated with bag overlap/entry OR torso/pose pocket vanish
+            # (Holding an object or setting it visibly down on a table stays routine unless covered by a rule)
+            corroborated_bag_concealment = (
+                st.item_bag_overlap_frames >= 2
+                or (st.item_bag_overlap_frames >= 1 and st.item_disappeared_frames >= 1)
+                or (st.near_bag_frames >= 1 and st.item_disappeared_frames >= 2)
+            )
             corroborated_pocket_vanish = (
                 st.item_disappeared_frames >= 2
                 and (st.item_in_torso_frames >= 1 or st.wrist_pocket_frames >= 1)
             )
             if st.near_product_frames >= 1 and (
-                st.near_bag_frames >= 1
-                or corroborated_pocket_vanish
-                or (st.item_in_torso_frames >= 2 and len(st.positions) >= 3)
+                corroborated_bag_concealment or corroborated_pocket_vanish
             ):
                 item_lbl = st.last_item_class or "object"
-                if st.near_bag_frames >= 1:
+                if corroborated_bag_concealment:
                     ev_summary = (
                         f"{label} showed sequential {item_lbl} proximity ({st.near_product_frames} frame(s)) "
-                        f"and bag proximity ({st.near_bag_frames} frame(s))."
+                        f"and bag overlap/proximity ({st.near_bag_frames} frame(s))."
                     )
-                elif corroborated_pocket_vanish:
+                else:
                     ev_summary = (
                         f"{label} brought {item_lbl} into torso/pocket zone before it left view "
                         f"across {st.item_disappeared_frames} frames"
                         + (" (pose wrist-hip proximity observed)." if st.wrist_pocket_frames >= 1 else ".")
-                    )
-                else:
-                    ev_summary = (
-                        f"{label} moved {item_lbl} close to torso/pocket area across {st.item_in_torso_frames} frame(s)."
                     )
                 activities.append(
                     ObservableActivityOutput(

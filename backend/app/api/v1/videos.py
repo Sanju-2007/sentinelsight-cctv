@@ -2,11 +2,10 @@
 
 import asyncio
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthenticatedActor, require_roles
@@ -31,6 +30,7 @@ from app.services import (
     video_service,
     video_tracking_stream,
 )
+from app.services.storage_service import build_storage_media_response
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -81,42 +81,41 @@ async def get_video(
 @router.get("/{video_id}/stream")
 async def stream_video(
     video_id: UUID,
+    request: Request,
     _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
     db: AsyncSession = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Stream uploaded video file with HTTP Range support for browser playback."""
     video = await video_service.get_video_or_404(db, video_id)
-    path = Path(video.storage_path)
-    if not path.exists():
-        from fastapi import HTTPException
-
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Stored video file is missing from storage.",
-        )
-    return FileResponse(
-        path=path,
+    return build_storage_media_response(
+        storage_uri=video.storage_path,
         media_type=video.mime_type or "video/mp4",
+        request=request,
         filename=video.original_filename,
+        not_found_detail="Stored video file is missing from storage.",
     )
 
 
 @router.get("/{video_id}/thumbnail")
 async def get_video_thumbnail(
     video_id: UUID,
+    request: Request,
     _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Serve decoded JPEG thumbnail for an uploaded video."""
     video = await video_service.get_video_or_404(db, video_id)
-    if not video.thumbnail_path or not Path(video.thumbnail_path).exists():
-        from fastapi import HTTPException
-
+    if not video.thumbnail_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Thumbnail not available for this video.",
         )
-    return FileResponse(path=Path(video.thumbnail_path), media_type="image/jpeg")
+    return build_storage_media_response(
+        storage_uri=video.thumbnail_path,
+        media_type="image/jpeg",
+        request=request,
+        not_found_detail="Thumbnail not available for this video.",
+    )
 
 
 @router.get("/{video_id}/frames", response_model=VideoFramesResponse)
@@ -131,24 +130,44 @@ async def list_sampled_frames(
     return video_service.build_sampled_frames_timeline(video, sample_count=count)
 
 
+def _render_frame_annotations_sync(
+    jpeg_bytes: bytes,
+    frame_tracks: list[TrackedObject],
+    frame_dets: list[DetectionBox],
+) -> bytes:
+    """Decode JPEG and render bounding boxes / track trails inside a worker thread."""
+    import cv2
+    import numpy as np
+
+    arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        return jpeg_bytes
+    if frame_tracks:
+        annotated = tracking_service.draw_tracks_on_frame(img, frame_tracks, frame_dets)
+    else:
+        annotated = detection_service.draw_detections_on_frame(img, frame_dets)
+    ok_enc, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok_enc else jpeg_bytes
+
+
 @router.get("/{video_id}/frames/{frame_index}")
 async def get_extracted_frame(
     video_id: UUID,
     frame_index: int,
     annotate: bool = Query(default=False),
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Extract a decoded frame as JPEG, optionally overlaid with persisted bounding boxes."""
     video = await video_service.get_video_or_404(db, video_id)
     jpeg_bytes, timestamp_sec = await asyncio.to_thread(
-        video_service.extract_frame_jpeg, Path(video.storage_path), frame_index
+        video_service.extract_frame_jpeg, video.storage_path, frame_index
     )
     if annotate:
-        import cv2
-        import numpy as np
-
-        detections = await detection_service.list_detections(db=db, video_id=video.id)
+        detections = await detection_service.list_detections(
+            db=db, video_id=video.id, frame_index=frame_index, limit=500
+        )
         tracks = await tracking_service.list_tracks(db=db, video_id=video.id)
 
         frame_dets = [
@@ -160,7 +179,7 @@ async def get_extracted_frame(
                 model_version=d.model_version,
             )
             for d in detections
-            if d.frame_index == frame_index and len(d.bbox) == 4
+            if len(d.bbox) == 4
         ]
 
         frame_tracks: list[TrackedObject] = []
@@ -196,20 +215,9 @@ async def get_extracted_frame(
                 )
 
         if frame_tracks or frame_dets:
-            arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
-            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if img is not None:
-                if frame_tracks:
-                    annotated = tracking_service.draw_tracks_on_frame(
-                        img, frame_tracks, frame_dets
-                    )
-                else:
-                    annotated = detection_service.draw_detections_on_frame(img, frame_dets)
-                ok_enc, buf = cv2.imencode(
-                    ".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
-                )
-                if ok_enc:
-                    jpeg_bytes = buf.tobytes()
+            jpeg_bytes = await asyncio.to_thread(
+                _render_frame_annotations_sync, jpeg_bytes, frame_tracks, frame_dets
+            )
 
     return Response(
         content=jpeg_bytes,
@@ -222,7 +230,7 @@ async def get_extracted_frame(
 async def detect_video_objects(
     video_id: UUID,
     payload: VideoDetectRequest | None = None,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoDetectResponse:
     """Run object detection across sampled frames of an uploaded video and persist results."""
@@ -232,6 +240,7 @@ async def detect_video_objects(
         video_id=video_id,
         sample_count=req.sample_count,
         confidence_threshold=req.confidence_threshold,
+        actor=actor,
     )
 
 
@@ -239,7 +248,7 @@ async def detect_video_objects(
 async def track_video_people(
     video_id: UUID,
     payload: VideoTrackRequest | None = None,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoTrackResponse:
     """Run detection + ByteTrack across sampled frames and persist anonymous trajectories."""
@@ -249,6 +258,7 @@ async def track_video_people(
         video_id=video_id,
         sample_count=req.sample_count,
         confidence_threshold=req.confidence_threshold,
+        actor=actor,
     )
 
 
@@ -256,7 +266,7 @@ async def track_video_people(
 async def analyze_video_activities(
     video_id: UUID,
     payload: VideoActivityAnalyzeRequest | None = None,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoActivityAnalyzeResponse:
     """Run temporal activity state machine (and optional VideoMAE model) on a recording."""
@@ -266,6 +276,7 @@ async def analyze_video_activities(
         video_id=video_id,
         sample_count=req.sample_count,
         run_action_model=req.run_action_model,
+        actor=actor,
     )
 
 
@@ -273,7 +284,7 @@ async def analyze_video_activities(
 async def detect_video_incidents(
     video_id: UUID,
     payload: VideoDetectIncidentsRequest | None = None,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> VideoDetectIncidentsResponse:
     """Run full Phase 3-6 pipeline: detect, track, evaluate rules, and save incident evidence."""
@@ -284,9 +295,10 @@ async def detect_video_incidents(
             video_id=video_id,
             sample_count=req.sample_count,
             run_action_model=req.run_action_model,
+            actor=actor,
         )
     )
-    summaries = [await incident_service._hydrate_summary(db, ev) for ev in events]
+    summaries = await incident_service.hydrate_incident_summaries(db, events)
     return VideoDetectIncidentsResponse(
         video_id=video_id,
         frames_analyzed=frames_cnt,

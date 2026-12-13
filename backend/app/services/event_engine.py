@@ -2,7 +2,6 @@
 
 from datetime import datetime, time, timedelta, tzinfo, UTC
 import logging
-from pathlib import Path
 import sys
 import uuid
 from zoneinfo import ZoneInfo
@@ -11,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import REPO_ROOT, get_settings
 from app.database.base import utc_now
 from app.models import (
@@ -31,7 +31,10 @@ from app.services.evidence_service import (
     save_event_snapshot_from_video,
     save_person_face_crop_from_video,
 )
-from app.services.notification_service import create_and_broadcast_notification
+from app.services.notification_service import (
+    create_notification_record,
+    ws_notification_manager,
+)
 from app.services.tracking_service import create_tracker_instance
 from app.services.video_service import get_video_or_404
 
@@ -97,6 +100,22 @@ _SUSPICIOUS_ELIGIBLE_TYPES = frozenset(
         "zone_dwell",
     }
 )
+
+
+EXPLICIT_RULE_ONLY_ACTIVITIES = frozenset(
+    {"WALKING", "ZONE_DWELL", "SHELF_INTERACTION", "LEAVING_OBJECT"}
+)
+
+
+def should_emit_incident(
+    is_normal: bool, activity_label: str, matched_rule
+) -> bool:
+    """Only escalate routine, object-holding, or left-on-table cues when an active Smart Rule matches."""
+    if matched_rule is not None:
+        return True
+    if is_normal or activity_label in EXPLICIT_RULE_ONLY_ACTIVITIES:
+        return False
+    return True
 
 
 def candidate_rule_event_types(rule_event_type: str) -> list[str]:
@@ -253,6 +272,7 @@ async def process_video_for_incidents(
     video_id: uuid.UUID,
     sample_count: int = 12,
     run_action_model: bool = False,
+    actor: AuthenticatedActor | None = None,
 ) -> tuple[int, int, int, int, list[Event]]:
     """Run Phase 3-6 pipeline on a video and persist candidate incidents & evidence."""
     import asyncio
@@ -277,7 +297,7 @@ async def process_video_for_incidents(
 
     inferred, _ = await asyncio.to_thread(
         run_video_frames_inference,
-        Path(video.storage_path),
+        video.storage_path,
         indices,
         None,
     )
@@ -286,6 +306,7 @@ async def process_video_for_incidents(
         video=video,
         inferred=inferred,
         run_action_model=run_action_model,
+        actor=actor,
     )
 
 
@@ -295,6 +316,7 @@ async def evaluate_frame_batches_for_incidents(
     inferred: list[tuple[int, float, list]],
     existing_track_rows: dict[str, Track] | None = None,
     run_action_model: bool = False,
+    actor: AuthenticatedActor | None = None,
 ) -> tuple[int, int, int, int, list[Event]]:
     """Evaluate pre-inferred video frames against state machine + active NLP rules and persist incidents."""
     import asyncio
@@ -345,7 +367,7 @@ async def evaluate_frame_batches_for_incidents(
     frames_for_models: list = []
     if (pose_ready or (run_action_model and action_ready)) and video.storage_path:
         frames_for_models = await asyncio.to_thread(
-            _extract_bgr_frames, Path(video.storage_path), indices
+            _extract_bgr_frames, video.storage_path, indices
         )
 
     for pos_idx, (frame_idx, offset_sec, boxes) in enumerate(inferred):
@@ -444,6 +466,7 @@ async def evaluate_frame_batches_for_incidents(
         action_predictions=action_preds_dicts
     )
     created_events: list[Event] = []
+    pending_ws_payloads: list[dict] = []
     deduplicated_count = 0
     detector_version = detection_manager.health().version
 
@@ -467,8 +490,9 @@ async def evaluate_frame_batches_for_incidents(
             evidence_summary=act.evidence_summary,
             target_class="PERSON" if act.track_label else "OBJECT",
         )
-        # Routine activities only escalate to alerts if explicitly matched by an active Smart Rule
-        if act.is_normal and matched_rule is None:
+        # Routine movement, holding an object, or setting an object on a table
+        # only trigger alerts when explicitly covered by an active Smart Rule.
+        if not should_emit_incident(act.is_normal, act.activity_label, matched_rule):
             continue
 
         trk_row = track_rows.get(act.track_label) if act.track_label else None
@@ -550,7 +574,7 @@ async def evaluate_frame_batches_for_incidents(
 
         snap_path, face_blurred = await asyncio.to_thread(
             save_event_snapshot_from_video,
-            Path(video.storage_path),
+            video.storage_path,
             snap_frame_idx,
             ev.id,
             settings,
@@ -571,7 +595,7 @@ async def evaluate_frame_batches_for_incidents(
 
         clip_path, clip_dur = await asyncio.to_thread(
             extract_event_clip_from_video,
-            Path(video.storage_path),
+            video.storage_path,
             act.start_sec,
             act.end_sec,
             ev.id,
@@ -592,7 +616,7 @@ async def evaluate_frame_batches_for_incidents(
         if snap_bbox is not None:
             face_path, face_meta = await asyncio.to_thread(
                 save_person_face_crop_from_video,
-                Path(video.storage_path),
+                video.storage_path,
                 snap_frame_idx,
                 ev.id,
                 settings,
@@ -616,18 +640,24 @@ async def evaluate_frame_batches_for_incidents(
                 if matched_rule is not None
                 else f"Review Required: {incident_category.replace('_', ' ').title()}"
             )
-            await create_and_broadcast_notification(
+            _, ws_payload = await create_notification_record(
                 db=db,
                 event_id=ev.id,
                 title=notif_title,
                 message=f"{rule_note}{act.evidence_summary}",
                 severity="review_required",
             )
+            pending_ws_payloads.append(ws_payload)
         created_events.append(ev)
 
+    audit_actor = (
+        audit_actor_fields(actor)
+        if actor is not None
+        else {"actor_id": None, "actor_label": "event-engine"}
+    )
     db.add(
         AuditLog(
-            actor_label="event-engine",
+            **audit_actor,
             action="video.incidents_evaluated",
             resource_type="video",
             resource_id=str(video.id),
@@ -641,6 +671,8 @@ async def evaluate_frame_batches_for_incidents(
     await db.commit()
     for ev in created_events:
         await db.refresh(ev)
+    for ws_payload in pending_ws_payloads:
+        await ws_notification_manager.broadcast_json(ws_payload)
 
     return (
         len(inferred),

@@ -10,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import REPO_ROOT, get_settings
 from app.models import AuditLog, CameraZone, ModelRegistry, UploadedVideo
 from app.providers.action_models import (
@@ -29,6 +30,7 @@ from app.schemas.activity import (
     VideoActivityAnalyzeResponse,
 )
 from app.services.detection_service import detection_manager, run_video_frames_inference
+from app.services.storage_service import storage_manager
 from app.services.tracking_service import create_tracker_instance
 from app.services.video_service import get_video_or_404
 
@@ -48,9 +50,13 @@ class ActivityModelManager:
 
     def __init__(self) -> None:
         settings = get_settings()
+        allow_nc = settings.ALLOW_NON_COMMERCIAL_MODELS or (
+            settings.APP_ENV.lower() not in {"production", "prod", "staging"}
+        )
         self._pose: PoseEstimatorProvider = RTMPoseOnnxProvider(
             model_path=settings.POSE_MODEL_PATH,
             keypoint_threshold=settings.POSE_KEYPOINT_CONF_THRESHOLD,
+            device=settings.COMPUTE_DEVICE,
         )
         self._action: ActionRecognitionProvider = VideoMAEActionProvider(
             model_id=settings.ACTION_MODEL_ID,
@@ -58,6 +64,8 @@ class ActivityModelManager:
             is_fine_tuned=settings.ACTION_MODEL_FINE_TUNED,
             clip_frames=settings.ACTION_CLIP_FRAMES,
             confidence_threshold=settings.ACTION_CONFIDENCE_THRESHOLD,
+            model_revision=settings.ACTION_MODEL_REVISION,
+            allow_non_commercial=allow_nc,
         )
 
     def set_pose_provider(self, provider: PoseEstimatorProvider) -> None:
@@ -192,7 +200,10 @@ async def list_camera_zones(db: AsyncSession, camera_id: UUID) -> list[CameraZon
 
 
 async def create_camera_zone(
-    db: AsyncSession, camera_id: UUID, payload: CameraZoneCreate
+    db: AsyncSession,
+    camera_id: UUID,
+    payload: CameraZoneCreate,
+    actor: AuthenticatedActor | None = None,
 ) -> CameraZone:
     existing = await db.execute(
         select(CameraZone).where(
@@ -219,7 +230,7 @@ async def create_camera_zone(
     await db.flush()
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera_zone.created",
             resource_type="camera_zone",
             resource_id=str(zone.id),
@@ -232,7 +243,10 @@ async def create_camera_zone(
 
 
 async def delete_camera_zone(
-    db: AsyncSession, camera_id: UUID, zone_id: UUID
+    db: AsyncSession,
+    camera_id: UUID,
+    zone_id: UUID,
+    actor: AuthenticatedActor | None = None,
 ) -> None:
     res = await db.execute(
         select(CameraZone).where(
@@ -248,7 +262,7 @@ async def delete_camera_zone(
     await db.delete(zone)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="camera_zone.deleted",
             resource_type="camera_zone",
             resource_id=str(zone_id),
@@ -258,18 +272,19 @@ async def delete_camera_zone(
     await db.commit()
 
 
-def _extract_bgr_frames(video_path: Path, indices: list[int]) -> list:
-    cap = cv2.VideoCapture(str(video_path))
-    frames = []
-    try:
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
-            ret, bgr = cap.read()
-            if ret and bgr is not None:
-                frames.append(bgr)
-    finally:
-        cap.release()
-    return frames
+def _extract_bgr_frames(video_path: Path | str, indices: list[int]) -> list:
+    with storage_manager.get_backend().local_file_path(str(video_path)) as local_path:
+        cap = cv2.VideoCapture(str(local_path))
+        frames = []
+        try:
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
+                ret, bgr = cap.read()
+                if ret and bgr is not None:
+                    frames.append(bgr)
+        finally:
+            cap.release()
+        return frames
 
 
 async def analyze_video_activities(
@@ -277,6 +292,7 @@ async def analyze_video_activities(
     video_id: UUID,
     sample_count: int = 12,
     run_action_model: bool = False,
+    actor: AuthenticatedActor | None = None,
 ) -> VideoActivityAnalyzeResponse:
     """Evaluate temporal state machines (tracks + objects + zones + optional action model)."""
     if not detection_manager.is_ready():
@@ -308,7 +324,7 @@ async def analyze_video_activities(
 
     inferred, _ = await asyncio.to_thread(
         run_video_frames_inference,
-        Path(video.storage_path),
+        video.storage_path,
         indices,
         None,
     )
@@ -340,7 +356,7 @@ async def analyze_video_activities(
     pose_ready = activity_manager.is_pose_ready()
     if pose_ready or (run_action_model and activity_manager.is_action_ready()):
         frames_for_models = await asyncio.to_thread(
-            _extract_bgr_frames, Path(video.storage_path), indices
+            _extract_bgr_frames, video.storage_path, indices
         )
 
     seen_tracks: set[str] = set()
@@ -401,7 +417,7 @@ async def analyze_video_activities(
     outputs = sm.summarize(action_predictions=action_preds_dicts)
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="video.activity_analyzed",
             resource_type="video",
             resource_id=str(video.id),

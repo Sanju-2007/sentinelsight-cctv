@@ -535,3 +535,124 @@ def test_zone_dwell_and_restricted_zone_attribution() -> None:
     assert "ENTERING_RESTRICTED_ZONE" in res_acts
     assert res_acts["ENTERING_RESTRICTED_ZONE"].zone_key == "zone_vault"
 
+
+def test_non_commercial_license_guard_ort_providers_and_sha256(tmp_path: Path) -> None:
+    """Verify commercial-license enforcement, ONNX provider resolution, and SHA-256 verification."""
+    from app.providers.face_detectors import RetinaFaceSCRFDDetector
+    from app.providers.onnx_utils import (
+        resolve_ort_execution_providers,
+        verify_file_sha256,
+    )
+
+    assert resolve_ort_execution_providers(
+        "auto", ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    ) == (["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda")
+    assert resolve_ort_execution_providers(
+        "mps", ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    ) == (["CoreMLExecutionProvider", "CPUExecutionProvider"], "coreml")
+    assert resolve_ort_execution_providers("cuda", ["CPUExecutionProvider"]) == (
+        ["CPUExecutionProvider"],
+        "cpu",
+    )
+
+    sample = tmp_path / "dummy.onnx"
+    sample.write_bytes(b"onnx-payload")
+    actual = verify_file_sha256(sample)
+    assert len(actual) == 64
+    assert verify_file_sha256(sample, actual) == actual
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        verify_file_sha256(sample, "0" * 64)
+
+    # Non-commercial default SCRFD blocked when allow_non_commercial=False
+    blocked_face = RetinaFaceSCRFDDetector(allow_non_commercial=False)
+    h_face = blocked_face.load()
+    assert h_face.status == "unavailable"
+    assert "non-commercial" in h_face.detail.lower()
+
+    # Non-commercial generic Kinetics VideoMAE blocked when allow_non_commercial=False
+    blocked_action = VideoMAEActionProvider(
+        model_id="MCG-NJU/videomae-base-finetuned-kinetics",
+        is_fine_tuned=False,
+        allow_non_commercial=False,
+    )
+    h_act = blocked_action.load()
+    assert h_act.status == "unavailable"
+    assert "non-commercial" in h_act.detail.lower()
+
+    # Custom checkpoint triggers SHA-256 verification and neutral custom license label
+    custom_face = RetinaFaceSCRFDDetector(
+        model_path=str(sample),
+        expected_sha256="deadbeef" * 8,
+        allow_non_commercial=False,
+    )
+    h_custom = custom_face.load()
+    assert h_custom.status == "unavailable"
+    assert "sha-256 checksum mismatch" in h_custom.detail.lower()
+    assert "custom" in h_custom.license_name.lower()
+
+
+def test_training_validation_split_helper_and_unseen_label_guard(tmp_path: Path) -> None:
+    """Training script must compute validation metrics and reject unseen validation labels."""
+    import json
+    import sys
+    from types import SimpleNamespace
+    import torch
+    from torch.utils.data import DataLoader
+
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from training.scripts.train_action_classifier import evaluate_split, train
+
+    class ToyActionClassifier(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = torch.nn.Linear(4, 2)
+
+        def forward(self, pixel_values: torch.Tensor, labels: torch.Tensor):
+            logits = self.fc(pixel_values)
+            loss = torch.nn.functional.cross_entropy(logits, labels)
+            return SimpleNamespace(logits=logits, loss=loss)
+
+    model = ToyActionClassifier()
+    val_loader = DataLoader(
+        [
+            {"pixel_values": torch.tensor([1.0, 0.0, 0.0, 0.0]), "labels": torch.tensor(0)},
+            {"pixel_values": torch.tensor([0.0, 1.0, 0.0, 0.0]), "labels": torch.tensor(1)},
+        ],
+        batch_size=2,
+    )
+    val_loss, val_acc = evaluate_split(model, val_loader, "cpu")
+    assert val_loss >= 0.0
+    assert 0.0 <= val_acc <= 1.0
+
+    # Unseen class in val.json must raise RuntimeError before downloading or training
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    (ds_dir / "train.json").write_text(
+        json.dumps([{"clip_path": "a.mp4", "label": "WALKING"}]), encoding="utf-8"
+    )
+    (ds_dir / "val.json").write_text(
+        json.dumps([{"clip_path": "b.mp4", "label": "UNSEEN_CLASS"}]), encoding="utf-8"
+    )
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "experiment_name": "test",
+                "seed": 42,
+                "base_model_id": "MCG-NJU/videomae-base-finetuned-kinetics",
+                "num_frames": 8,
+                "batch_size": 1,
+                "epochs": 1,
+                "learning_rate": 1e-4,
+                "weight_decay": 0.01,
+                "output_dir": str(tmp_path / "out"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="unseen labels"):
+        train(cfg_path, ds_dir)
+

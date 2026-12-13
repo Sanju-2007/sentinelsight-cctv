@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = DEFAULT_DEV_SECRET_KEY
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     AUTH_REQUIRED: bool = False
+    AUTH_LOGIN_MAX_ATTEMPTS: int = 10
+    AUTH_LOGIN_WINDOW_SECONDS: int = 300
 
     @model_validator(mode="after")
     def validate_security_defaults(self) -> "Settings":
@@ -57,10 +59,14 @@ class Settings(BaseSettings):
                 )
         return self
 
-    DATABASE_URL: str = "postgresql+asyncpg://sanju@127.0.0.1:5432/cctv_surveillance"
-    DATABASE_SYNC_URL: str = "postgresql+psycopg://sanju@127.0.0.1:5432/cctv_surveillance"
+    DATABASE_URL: str = (
+        "postgresql+asyncpg://cctv_admin:change_me_in_env@127.0.0.1:5432/cctv_surveillance"
+    )
+    DATABASE_SYNC_URL: str = (
+        "postgresql+psycopg://cctv_admin:change_me_in_env@127.0.0.1:5432/cctv_surveillance"
+    )
     TEST_DATABASE_URL: str = (
-        "postgresql+asyncpg://sanju@127.0.0.1:5432/cctv_surveillance_test"
+        "postgresql+asyncpg://cctv_admin:change_me_in_env@127.0.0.1:5432/cctv_surveillance_test"
     )
 
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
@@ -82,15 +88,19 @@ class Settings(BaseSettings):
     TARGET_INFERENCE_FPS: int = 5
     FRAME_QUEUE_MAX_SIZE: int = 32
     RTSP_RECONNECT_MAX_DELAY_SEC: int = 15
+    ALLOW_NON_COMMERCIAL_MODELS: bool = False
 
     DETECTOR_PROVIDER: str = "rtdetrv2"
     DETECTOR_MODEL_ID: str = "PekingU/rtdetr_v2_r18vd"
+    DETECTOR_MODEL_REVISION: str = ""
     DETECTOR_CONFIDENCE_THRESHOLD: float = 0.45
     DETECTOR_CUSTOM_CLASSES_PATH: str = ""
     DETECTOR_AUTO_LOAD: bool = False
 
     FACE_DETECTOR_MODEL_ID: str = "KlingTeam/LivePortrait"
+    FACE_DETECTOR_MODEL_REVISION: str = ""
     FACE_DETECTOR_MODEL_PATH: str = ""
+    FACE_DETECTOR_SHA256: str = ""
     FACE_DETECTOR_CONFIDENCE_THRESHOLD: float = 0.45
     FACE_DETECTOR_AUTO_LOAD: bool = False
 
@@ -108,6 +118,7 @@ class Settings(BaseSettings):
 
     ACTION_PROVIDER: str = "videomae"
     ACTION_MODEL_ID: str = "MCG-NJU/videomae-base-finetuned-kinetics"
+    ACTION_MODEL_REVISION: str = ""
     ACTION_MODEL_FINE_TUNED: bool = False
     ACTION_CLIP_FRAMES: int = 16
     ACTION_CONFIDENCE_THRESHOLD: float = 0.25

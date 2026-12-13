@@ -1,10 +1,12 @@
 """RTMPose ONNX provider via ONNX Runtime (Apache-2.0 MMPose export compatible)."""
 
 from pathlib import Path
+import threading
 
 import cv2
 import numpy as np
 
+from app.providers.onnx_utils import resolve_ort_execution_providers
 from app.providers.pose.base import (
     PoseHealth,
     PoseKeypoints,
@@ -27,10 +29,14 @@ class RTMPoseOnnxProvider:
         self,
         model_path: str = "",
         keypoint_threshold: float = 0.35,
+        device: str = "cpu",
     ) -> None:
         self.version = model_path or "rtmpose-onnx-unconfigured"
         self.model_path = model_path
         self.keypoint_threshold = keypoint_threshold
+        self.requested_device = device
+        self.active_device = "cpu"
+        self._lock = threading.RLock()
         self._session = None
         self._input_name: str | None = None
         self._status: str = "not_loaded"
@@ -40,48 +46,53 @@ class RTMPoseOnnxProvider:
         )
 
     def load(self) -> PoseHealth:
-        if not self.model_path:
-            self._status = "not_loaded"
-            self._detail = (
-                "POSE_MODEL_PATH is not configured. Supply an exported RTMPose .onnx path to enable pose keypoints."
-            )
+        with self._lock:
+            if not self.model_path:
+                self._status = "not_loaded"
+                self._detail = (
+                    "POSE_MODEL_PATH is not configured. Supply an exported RTMPose .onnx path to enable pose keypoints."
+                )
+                return self.health()
+
+            path = Path(self.model_path)
+            if not path.exists():
+                self._status = "unavailable"
+                self._detail = f"Pose ONNX checkpoint not found at '{path}'."
+                return self.health()
+
+            try:
+                import onnxruntime as ort
+
+                providers, active_dev = resolve_ort_execution_providers(
+                    self.requested_device, ort.get_available_providers()
+                )
+                sess = ort.InferenceSession(str(path), providers=providers)
+                self._session = sess
+                self._input_name = sess.get_inputs()[0].name
+                self.active_device = active_dev
+                self._status = "ready"
+                self._detail = f"Loaded RTMPose ONNX model from {path.name} on {active_dev}."
+            except Exception as exc:
+                self._session = None
+                self._status = "unavailable"
+                self._detail = f"Failed to load RTMPose ONNX model: {exc}"
             return self.health()
-
-        path = Path(self.model_path)
-        if not path.exists():
-            self._status = "unavailable"
-            self._detail = f"Pose ONNX checkpoint not found at '{path}'."
-            return self.health()
-
-        try:
-            import onnxruntime as ort
-
-            sess = ort.InferenceSession(
-                str(path), providers=["CPUExecutionProvider"]
-            )
-            self._session = sess
-            self._input_name = sess.get_inputs()[0].name
-            self._status = "ready"
-            self._detail = f"Loaded RTMPose ONNX model from {path.name}."
-        except Exception as exc:
-            self._session = None
-            self._status = "unavailable"
-            self._detail = f"Failed to load RTMPose ONNX model: {exc}"
-        return self.health()
 
     def is_ready(self) -> bool:
-        return self._status == "ready" and self._session is not None
+        with self._lock:
+            return self._status == "ready" and self._session is not None
 
     def health(self) -> PoseHealth:
-        return PoseHealth(
-            name=self.name,
-            provider=self.provider,
-            version=self.version,
-            license_name=self.license_name,
-            device="cpu",
-            status=self._status,  # type: ignore[arg-type]
-            detail=self._detail,
-        )
+        with self._lock:
+            return PoseHealth(
+                name=self.name,
+                provider=self.provider,
+                version=self.version,
+                license_name=self.license_name,
+                device=self.active_device,
+                status=self._status,  # type: ignore[arg-type]
+                detail=self._detail,
+            )
 
     def estimate(
         self, frame_bgr: np.ndarray, person_bbox_xyxy: tuple[float, float, float, float]
@@ -107,7 +118,11 @@ class RTMPoseOnnxProvider:
         std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
         norm = ((rgb - mean) / std).transpose(2, 0, 1)[None, ...]
 
-        outputs = self._session.run(None, {self._input_name: norm})
+        with self._lock:
+            if not self.is_ready():
+                raise PoseUnavailableError(self._detail)
+            assert self._session is not None and self._input_name is not None
+            outputs = self._session.run(None, {self._input_name: norm})
         simcc_x, simcc_y = outputs[0][0], outputs[1][0]  # [17, W*2], [17, H*2]
 
         keypoints: list[tuple[float, float, float]] = []

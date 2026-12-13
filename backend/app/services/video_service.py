@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import Settings
-from app.models import AuditLog, Camera, UploadedVideo
+from app.models import AuditLog, Camera, Event, EvidenceAsset, UploadedVideo
 from app.schemas.video import ExtractedFrameInfo, VideoFramesResponse, VideoResponse
 from app.services.storage_service import storage_manager
 
@@ -108,7 +108,7 @@ def probe_video_and_save_thumbnail(
         cap.release()
 
 
-def extract_frame_jpeg(video_path: Path, frame_index: int) -> tuple[bytes, float]:
+def extract_frame_jpeg(video_path: Path | str, frame_index: int) -> tuple[bytes, float]:
     """Seek to a specific frame index and return (jpeg_bytes, timestamp_seconds)."""
     if frame_index < 0:
         raise HTTPException(
@@ -116,43 +116,44 @@ def extract_frame_jpeg(video_path: Path, frame_index: int) -> tuple[bytes, float
             detail="frame_index must be non-negative.",
         )
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        cap.release()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to open stored video for frame extraction.",
-        )
-
-    try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        if total_frames > 0 and frame_index >= total_frames:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Frame index {frame_index} exceeds video frame count ({total_frames}).",
-            )
-
-        cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_index))
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Frame {frame_index} could not be decoded.",
-            )
-
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        timestamp_sec = round(frame_index / fps, 3) if fps > 0 else 0.0
-        ok_enc, buf = cv2.imencode(
-            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
-        )
-        if not ok_enc:
+    with storage_manager.get_backend().local_file_path(str(video_path)) as local_path:
+        cap = cv2.VideoCapture(str(local_path))
+        if not cap.isOpened():
+            cap.release()
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to encode extracted frame as JPEG.",
+                detail="Unable to open stored video for frame extraction.",
             )
-        return buf.tobytes(), timestamp_sec
-    finally:
-        cap.release()
+
+        try:
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total_frames > 0 and frame_index >= total_frames:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Frame index {frame_index} exceeds video frame count ({total_frames}).",
+                )
+
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_index))
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Frame {frame_index} could not be decoded.",
+                )
+
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            timestamp_sec = round(frame_index / fps, 3) if fps > 0 else 0.0
+            ok_enc, buf = cv2.imencode(
+                ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+            )
+            if not ok_enc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to encode extracted frame as JPEG.",
+                )
+            return buf.tobytes(), timestamp_sec
+        finally:
+            cap.release()
 
 
 def to_video_response(video: UploadedVideo) -> VideoResponse:
@@ -232,12 +233,14 @@ async def upload_video(
             )
 
     video_id = uuid.uuid4()
-    upload_dir = resolve_storage_dir(settings.UPLOAD_DIR)
-    snapshot_dir = resolve_storage_dir(settings.SNAPSHOT_DIR)
-
+    backend = storage_manager.get_backend(settings)
+    is_remote_backend = backend.backend_name != "local"
     stored_filename = f"{video_id}{ext}"
-    target_path = upload_dir / stored_filename
-    thumbnail_path = snapshot_dir / f"video_{video_id}_thumb.jpg"
+    video_key = f"uploads/{stored_filename}"
+    thumb_key = f"snapshots/video_{video_id}_thumb.jpg"
+
+    target_path = backend.resolve_local_target(video_key)
+    thumbnail_path = backend.resolve_local_target(thumb_key)
 
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     total_bytes = 0
@@ -256,8 +259,7 @@ async def upload_video(
                     )
                 out_f.write(chunk)
     except Exception:
-        if target_path.exists():
-            target_path.unlink(missing_ok=True)
+        target_path.unlink(missing_ok=True)
         raise
     finally:
         await file.close()
@@ -280,14 +282,32 @@ async def upload_video(
             detail=probe.error_detail or "Failed to decode uploaded video.",
         )
 
+    mime_type = file.content_type or "video/mp4"
+    stored_video_uri = await asyncio.to_thread(
+        backend.write_file,
+        video_key,
+        target_path,
+        mime_type,
+        is_remote_backend,
+    )
+    stored_thumb_uri: str | None = None
+    if thumbnail_path.exists():
+        stored_thumb_uri = await asyncio.to_thread(
+            backend.write_file,
+            thumb_key,
+            thumbnail_path,
+            "image/jpeg",
+            is_remote_backend,
+        )
+
     video = UploadedVideo(
         id=video_id,
         camera_id=camera_id,
         original_filename=original_name,
         stored_filename=stored_filename,
-        storage_path=str(target_path),
-        thumbnail_path=str(thumbnail_path) if thumbnail_path.exists() else None,
-        mime_type=file.content_type or "video/mp4",
+        storage_path=stored_video_uri,
+        thumbnail_path=stored_thumb_uri,
+        mime_type=mime_type,
         file_size_bytes=total_bytes,
         duration_seconds=probe.duration_seconds,
         fps=probe.fps,
@@ -312,10 +332,17 @@ async def upload_video(
                 "height": probe.height,
                 "fps": probe.fps,
                 "camera_id": str(camera_id) if camera_id else None,
+                "storage_backend": backend.backend_name,
             },
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        await asyncio.to_thread(backend.delete_object, stored_video_uri)
+        if stored_thumb_uri:
+            await asyncio.to_thread(backend.delete_object, stored_thumb_uri)
+        raise
     await db.refresh(video)
     return video
 
@@ -351,16 +378,37 @@ def build_sampled_frames_timeline(
     )
 
 
+def _delete_storage_objects_sync(uris: list[str]) -> None:
+    backend = storage_manager.get_backend()
+    for uri in uris:
+        try:
+            backend.delete_object(uri)
+        except Exception:
+            pass
+
+
 async def delete_video(
     db: AsyncSession,
     video_id: uuid.UUID,
     actor: AuthenticatedActor | None = None,
 ) -> None:
-    """Delete an uploaded video record, its files, and log the deletion."""
+    """Delete an uploaded video record, its evidence/media files, and live stream state."""
+    from app.services.video_tracking_stream import live_video_registry
+
     video = await get_video_or_404(db, video_id)
-    storage_path = Path(video.storage_path)
-    thumb_path = Path(video.thumbnail_path) if video.thumbnail_path else None
+    storage_uri = video.storage_path
+    thumb_uri = video.thumbnail_path
     filename = video.original_filename
+
+    ev_assets_res = await db.execute(
+        select(EvidenceAsset.storage_uri)
+        .join(Event, EvidenceAsset.event_id == Event.id)
+        .where(Event.video_id == video_id)
+    )
+    uris_to_delete = [storage_uri]
+    if thumb_uri is not None:
+        uris_to_delete.append(thumb_uri)
+    uris_to_delete.extend(row[0] for row in ev_assets_res.all() if row[0])
 
     await db.delete(video)
     db.add(
@@ -369,12 +417,13 @@ async def delete_video(
             action="video.deleted",
             resource_type="video",
             resource_id=str(video_id),
-            details={"original_filename": filename},
+            details={
+                "original_filename": filename,
+                "removed_objects_count": len(uris_to_delete),
+            },
         )
     )
     await db.commit()
 
-    backend = storage_manager.get_backend()
-    backend.delete_object(str(storage_path))
-    if thumb_path is not None:
-        backend.delete_object(str(thumb_path))
+    live_video_registry.remove(video_id)
+    await asyncio.to_thread(_delete_storage_objects_sync, uris_to_delete)

@@ -89,3 +89,68 @@ async def test_update_and_delete_camera_lifecycle(client: AsyncClient) -> None:
 
     get_resp = await client.get(f"/api/v1/cameras/{cam_id}")
     assert get_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_camera_stream_url_rejects_ssrf_and_arbitrary_file_paths(
+    client: AsyncClient,
+) -> None:
+    """Reject metadata SSRF URLs, file:// paths on RTSP, and files outside STORAGE_ROOT."""
+    unsafe_cases = [
+        {
+            "camera_code": "CAM-SSRF-1",
+            "name": "Bad File RTSP",
+            "location": "Lab",
+            "stream_type": "rtsp",
+            "stream_url": "file:///etc/passwd",
+        },
+        {
+            "camera_code": "CAM-SSRF-2",
+            "name": "Bad Local File",
+            "location": "Lab",
+            "stream_type": "file",
+            "stream_url": "/etc/passwd",
+        },
+        {
+            "camera_code": "CAM-SSRF-3",
+            "name": "Bad Metadata IP",
+            "location": "Lab",
+            "stream_type": "rtsp",
+            "stream_url": "http://169.254.169.254/latest/meta-data/",
+        },
+        {
+            "camera_code": "CAM-SSRF-4",
+            "name": "Bad Metadata Host",
+            "location": "Lab",
+            "stream_type": "rtsp",
+            "stream_url": "http://metadata.google.internal/computeMetadata/v1/",
+        },
+        {
+            "camera_code": "CAM-SSRF-5",
+            "name": "Upload With URL",
+            "location": "Lab",
+            "stream_type": "upload",
+            "stream_url": "rtsp://127.0.0.1:554/stream",
+        },
+    ]
+    for payload in unsafe_cases:
+        resp = await client.post("/api/v1/cameras", json=payload)
+        assert resp.status_code == 422, f"Expected 422 for {payload['camera_code']}, got {resp.status_code}"
+
+    # Valid upload camera updated with unsafe URL via PATCH must also be rejected
+    cam_ok = await client.post(
+        "/api/v1/cameras",
+        json={
+            "camera_code": "CAM-SAFE-1",
+            "name": "Safe Upload Cam",
+            "location": "Aisle 2",
+            "stream_type": "upload",
+        },
+    )
+    assert cam_ok.status_code == 201
+    cam_id = cam_ok.json()["id"]
+    bad_patch = await client.patch(
+        f"/api/v1/cameras/{cam_id}",
+        json={"stream_type": "rtsp", "stream_url": "http://169.254.169.254/latest/meta-data/"},
+    )
+    assert bad_patch.status_code == 422

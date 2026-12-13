@@ -108,7 +108,17 @@ _RULE_INTENT_TABLE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "unattended_object",
         "Unattended Object Alert",
-        ("unattended", "left behind", "abandoned", "leaving an object", "left an object"),
+        (
+            "unattended",
+            "left behind",
+            "abandoned",
+            "leaving an object",
+            "left an object",
+            "on the table",
+            "on a table",
+            "left on table",
+            "puts on table",
+        ),
     ),
     (
         "person_fall",
@@ -127,8 +137,16 @@ _RULE_INTENT_TABLE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
     (
         "unusual_shelf_interaction",
-        "Shelf Interaction Monitoring",
-        ("shelf", "product interaction", "picks up", "picking up"),
+        "Shelf / Object Holding Monitoring",
+        (
+            "shelf",
+            "product interaction",
+            "picks up",
+            "picking up",
+            "holding",
+            "carrying",
+            "carries",
+        ),
     ),
 )
 

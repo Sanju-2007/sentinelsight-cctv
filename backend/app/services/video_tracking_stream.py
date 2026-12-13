@@ -29,10 +29,12 @@ from app.services.detection_service import (
     detection_manager,
     sync_detector_registry,
 )
+from app.services.storage_service import storage_manager
 from app.services.event_engine import (
     ACTIVITY_TO_INCIDENT_CATEGORY,
     evaluate_frame_batches_for_incidents,
     select_matching_active_rule,
+    should_emit_incident,
 )
 from app.services.tracking_service import (
     create_tracker_instance,
@@ -207,6 +209,14 @@ class VideoLiveTrackingRegistry:
             ):
                 return
             self._statuses[key] = snapshot
+            if len(self._statuses) > 128:
+                stale_keys = [
+                    k
+                    for k, existing in self._statuses.items()
+                    if k != key and not existing.is_playing
+                ]
+                for stale_k in stale_keys[: len(self._statuses) - 128]:
+                    self._statuses.pop(stale_k, None)
         state_store.set_json(
             f"sentinelsight:live_status:{key}", snapshot.to_dict(), ttl_seconds=120
         )
@@ -218,6 +228,17 @@ class VideoLiveTrackingRegistry:
             if st is None:
                 return VideoLiveTrackingStatus(video_id=key)
             return replace(st, people=list(st.people), alerts=list(st.alerts))
+
+    def remove(self, video_id: UUID) -> None:
+        """Evict all cached live-tracking status and session metadata for a deleted video."""
+        key = str(video_id)
+        with self._lock:
+            self._statuses.pop(key, None)
+            self._active_sessions.pop(key, None)
+            lock_keys = [lk for lk in self._persist_locks if lk[0] == key]
+            for lk in lock_keys:
+                self._persist_locks.pop(lk, None)
+        state_store.delete(f"sentinelsight:live_status:{key}")
 
 
 live_video_registry = VideoLiveTrackingRegistry()
@@ -477,7 +498,7 @@ def _evaluate_live_frame_alerts(
             target_class="PERSON" if act.track_label else "OBJECT",
         )
         matched_rule_name = matched_rule.rule_name if matched_rule is not None else None
-        if act.is_normal and matched_rule_name is None:
+        if not should_emit_incident(act.is_normal, act.activity_label, matched_rule):
             continue
         key = (inc_cat, act.track_label)
         if key not in seen_alert_keys:
@@ -634,6 +655,11 @@ class _VideoFrameReader:
             self.cap.release()
 
 
+def _open_stream_reader(video_uri: str) -> _VideoFrameReader:
+    with storage_manager.get_backend().local_file_path(video_uri) as local_path:
+        return _VideoFrameReader(local_path)
+
+
 async def stream_live_video_tracking(
     video: UploadedVideo,
     request,
@@ -660,9 +686,8 @@ async def stream_live_video_tracking(
 
     settings = get_settings()
     target_fps = max(4, min(settings.TARGET_INFERENCE_FPS, 12))
-    video_path = Path(video.storage_path)
 
-    reader = await asyncio.to_thread(_VideoFrameReader, video_path)
+    reader = await asyncio.to_thread(_open_stream_reader, video.storage_path)
     if not reader.opened:
         live_video_registry.update(
             video.id,

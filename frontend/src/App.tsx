@@ -7,7 +7,7 @@ import { LiveMonitorPage } from "./pages/LiveMonitorPage";
 import { NlpAssistantPage } from "./pages/NlpAssistantPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { SystemStatusPage } from "./pages/SystemStatusPage";
-import { apiClient, setAuthToken } from "./services/apiClient";
+import { apiClient, getAuthToken, setAuthToken } from "./services/apiClient";
 import { parseSectionFromLocation, pushSectionHash } from "./utils/routing";
 import type {
   ActionModelHealthResponse,
@@ -62,9 +62,34 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const clearProtectedState = useCallback(() => {
+    setOverview(null);
+    setCameras([]);
+    setVideos([]);
+    setIncidents([]);
+    setNotifications([]);
+    setRules([]);
+    setDetectorHealth(null);
+    setActionHealth(null);
+    setFaceHealth(null);
+    setSystemSettings(null);
+  }, []);
+
   const fetchDashboardPayload = useCallback(async () => {
+    const [healthRes, authRes] = await Promise.all([
+      apiClient.getHealth(),
+      apiClient.getAuthStatus(),
+    ]);
+
+    if (authRes.auth_required && !authRes.current_user?.is_authenticated) {
+      return {
+        healthRes,
+        authRes,
+        requiresLogin: true as const,
+      };
+    }
+
     const [
-      healthRes,
       overviewRes,
       camerasRes,
       videosRes,
@@ -75,9 +100,7 @@ export function App() {
       actionRes,
       faceRes,
       settingsRes,
-      authRes,
     ] = await Promise.all([
-      apiClient.getHealth(),
       apiClient.getOverview(),
       apiClient.listCameras(),
       apiClient.listVideos(),
@@ -88,10 +111,11 @@ export function App() {
       apiClient.getActionHealth(),
       apiClient.getFaceHealth(),
       apiClient.getSystemSettings(),
-      apiClient.getAuthStatus(),
     ]);
     return {
       healthRes,
+      authRes,
+      requiresLogin: false as const,
       overviewRes,
       camerasRes,
       videosRes,
@@ -102,7 +126,6 @@ export function App() {
       actionRes,
       faceRes,
       settingsRes,
-      authRes,
     };
   }, []);
 
@@ -112,6 +135,12 @@ export function App() {
     try {
       const payload = await fetchDashboardPayload();
       setHealth(payload.healthRes);
+      setAuthStatus(payload.authRes);
+      if (payload.requiresLogin) {
+        clearProtectedState();
+        setAuthOpen(true);
+        return;
+      }
       setOverview(payload.overviewRes);
       setCameras(payload.camerasRes);
       setVideos(payload.videosRes);
@@ -122,7 +151,6 @@ export function App() {
       setActionHealth(payload.actionRes);
       setFaceHealth(payload.faceRes);
       setSystemSettings(payload.settingsRes);
-      setAuthStatus(payload.authRes);
     } catch (err) {
       setError(
         err instanceof Error
@@ -133,7 +161,7 @@ export function App() {
     } finally {
       setIsRefreshing(false);
     }
-  }, [fetchDashboardPayload]);
+  }, [clearProtectedState, fetchDashboardPayload]);
 
   const refreshAlertsSilent = useCallback(async () => {
     try {
@@ -157,6 +185,12 @@ export function App() {
         if (cancelled) return;
         setError(null);
         setHealth(payload.healthRes);
+        setAuthStatus(payload.authRes);
+        if (payload.requiresLogin) {
+          clearProtectedState();
+          setAuthOpen(true);
+          return;
+        }
         setOverview(payload.overviewRes);
         setCameras(payload.camerasRes);
         setVideos(payload.videosRes);
@@ -167,7 +201,6 @@ export function App() {
         setActionHealth(payload.actionRes);
         setFaceHealth(payload.faceRes);
         setSystemSettings(payload.settingsRes);
-        setAuthStatus(payload.authRes);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -181,7 +214,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [fetchDashboardPayload]);
+  }, [clearProtectedState, fetchDashboardPayload]);
 
   useEffect(() => {
     document.title = PAGE_TITLES[activeSection];
@@ -204,13 +237,21 @@ export function App() {
     };
   }, []);
 
+  const loginRequiredAndSignedOut = Boolean(
+    authStatus?.auth_required && !authStatus.current_user?.is_authenticated
+  );
+
   useEffect(() => {
-    if (typeof WebSocket === "undefined") return;
+    if (typeof WebSocket === "undefined" || loginRequiredAndSignedOut) return;
     let ws: WebSocket | null = null;
     let debounceTimer: number | null = null;
     try {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws/notifications`);
+      const tok = getAuthToken();
+      const wsQuery = tok ? `?token=${encodeURIComponent(tok)}` : "";
+      ws = new WebSocket(
+        `${proto}//${window.location.host}/api/v1/ws/notifications${wsQuery}`
+      );
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(String(event.data));
@@ -241,7 +282,7 @@ export function App() {
         ws.close();
       }
     };
-  }, [refreshAlertsSilent]);
+  }, [loginRequiredAndSignedOut, refreshAlertsSilent]);
 
   useEffect(() => {
     if (!liveToast) return;
@@ -362,6 +403,25 @@ export function App() {
       onOpenAuth={() => setAuthOpen(true)}
       onLogout={handleLogout}
     >
+      {loginRequiredAndSignedOut && (
+        <div
+          role="region"
+          aria-label="Authentication Required"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1D4ED8] bg-[#EFF6FF] p-4"
+        >
+          <p className="text-sm font-semibold text-[#0A0A0A]">
+            Authentication is required to view surveillance cameras, videos, and alerts.
+          </p>
+          <button
+            type="button"
+            onClick={() => setAuthOpen(true)}
+            className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1E40AF]"
+          >
+            {authStatus?.has_users ? "Sign In" : "Create Admin Account"}
+          </button>
+        </div>
+      )}
+
       {activeSection === "overview" && (
         <OverviewPage
           overview={overview}

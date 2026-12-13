@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ComponentHealth(BaseModel):
@@ -112,3 +113,18 @@ class SystemSettingsUpdate(BaseModel):
     event_dedup_window_seconds: int | None = Field(default=None, ge=5, le=3600)
     evidence_retention_days: int | None = Field(default=None, ge=1, le=365)
     face_blur_thumbnails: bool | None = None
+
+
+class AuditLogEntry(BaseModel):
+    """Immutable security and evidence-access audit entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    actor_id: UUID | None = None
+    actor_label: str
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    details: dict = Field(default_factory=dict)
+    created_at: datetime

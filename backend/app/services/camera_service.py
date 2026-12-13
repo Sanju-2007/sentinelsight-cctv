@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, UTC
+from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -9,8 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthenticatedActor, audit_actor_fields
-from app.core.config import get_settings
-from app.core.security import decrypt_secret, encrypt_secret, mask_stream_url
+from app.core.config import REPO_ROOT, get_settings
+from app.core.security import (
+    decrypt_secret,
+    encrypt_secret,
+    mask_stream_url,
+    validate_stream_url,
+)
 from app.models import AuditLog, Camera, Detection, UploadedVideo
 from app.schemas.camera import (
     CameraConnectionTestResponse,
@@ -115,11 +121,41 @@ async def update_camera(
     camera = await get_camera_or_404(db, camera_id)
 
     update_data = payload.model_dump(exclude_unset=True)
+    settings = get_settings()
+    raw_root = Path(settings.STORAGE_ROOT)
+    allowed_root = raw_root if raw_root.is_absolute() else (REPO_ROOT / raw_root).resolve(strict=False)
+    effective_stream_type = update_data.get("stream_type", camera.stream_type)
+
     if "stream_url" in update_data:
         raw_url = update_data.pop("stream_url")
-        settings = get_settings()
-        camera.stream_url_secret = encrypt_secret(raw_url, settings.SECRET_KEY)
-        camera.stream_url_masked = mask_stream_url(raw_url)
+        try:
+            validated_url = validate_stream_url(
+                raw_url,
+                effective_stream_type,
+                allowed_file_root=allowed_root,
+                allowed_extensions=settings.ALLOWED_VIDEO_EXTENSIONS,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        camera.stream_url_secret = encrypt_secret(validated_url, settings.SECRET_KEY)
+        camera.stream_url_masked = mask_stream_url(validated_url)
+    elif "stream_type" in update_data and camera.stream_url_secret:
+        existing_url = decrypt_secret(camera.stream_url_secret, settings.SECRET_KEY)
+        try:
+            validate_stream_url(
+                existing_url,
+                effective_stream_type,
+                allowed_file_root=allowed_root,
+                allowed_extensions=settings.ALLOWED_VIDEO_EXTENSIONS,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
 
     for field, value in update_data.items():
         setattr(camera, field, value)
@@ -182,12 +218,24 @@ async def _resolve_camera_source(
         return vid.storage_path, True
 
     if camera.stream_url_secret:
+        cfg = get_settings()
+        raw_root = Path(cfg.STORAGE_ROOT)
+        allowed_root = raw_root if raw_root.is_absolute() else (REPO_ROOT / raw_root).resolve(strict=False)
+        raw = decrypt_secret(camera.stream_url_secret, cfg.SECRET_KEY) or ""
+        try:
+            validated = validate_stream_url(
+                raw,
+                camera.stream_type,
+                allowed_file_root=allowed_root,
+                allowed_extensions=cfg.ALLOWED_VIDEO_EXTENSIONS,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Blocked unsafe camera stream source: {exc}",
+            ) from exc
         is_file = camera.stream_type in ("file", "upload")
-        raw = decrypt_secret(camera.stream_url_secret, get_settings().SECRET_KEY) or ""
-        if raw.startswith("file://"):
-            raw = raw[len("file://") :]
-            is_file = True
-        return raw, is_file
+        return validated, is_file
 
     # Check latest uploaded video linked to this camera
     res = await db.execute(
@@ -294,7 +342,9 @@ async def start_camera_ingestion(
 
 
 async def detect_latest_camera_frame(
-    db: AsyncSession, camera_id: UUID
+    db: AsyncSession,
+    camera_id: UUID,
+    actor: AuthenticatedActor | None = None,
 ) -> list[DetectionRecordResponse]:
     """Run object detection on a camera's latest ingested frame and persist results."""
     import cv2
@@ -341,6 +391,15 @@ async def detect_latest_camera_frame(
         db.add(row)
         saved.append(row)
 
+    db.add(
+        AuditLog(
+            **audit_actor_fields(actor),
+            action="camera.snapshot_detected",
+            resource_type="camera",
+            resource_id=str(camera.id),
+            details={"detections_saved": len(saved), "frame_sequence": frame.sequence},
+        )
+    )
     await db.commit()
     for row in saved:
         await db.refresh(row)

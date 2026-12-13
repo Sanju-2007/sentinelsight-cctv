@@ -3,8 +3,8 @@
 import argparse
 import csv
 import json
-from pathlib import Path
 import random
+from pathlib import Path
 
 import cv2
 

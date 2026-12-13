@@ -504,3 +504,21 @@ async def save_runtime_settings(
         )
     )
     await db.commit()
+
+
+async def list_audit_logs(
+    db: AsyncSession,
+    action_prefix: str | None = None,
+    resource_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[AuditLog]:
+    """Query immutable security audit log entries ordered newest first."""
+    stmt = select(AuditLog).order_by(AuditLog.created_at.desc())
+    if action_prefix:
+        stmt = stmt.where(AuditLog.action.startswith(action_prefix.strip()))
+    if resource_type:
+        stmt = stmt.where(AuditLog.resource_type == resource_type.strip())
+    stmt = stmt.offset(max(offset, 0)).limit(min(max(limit, 1), 200))
+    res = await db.execute(stmt)
+    return list(res.scalars().all())

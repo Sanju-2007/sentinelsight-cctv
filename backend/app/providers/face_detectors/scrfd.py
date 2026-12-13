@@ -7,6 +7,7 @@ biometric databases are created or loaded.
 
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -17,6 +18,10 @@ from app.providers.face_detectors.base import (
     FaceDetectionBox,
     FaceDetectorHealth,
     FaceDetectorUnavailableError,
+)
+from app.providers.onnx_utils import (
+    resolve_ort_execution_providers,
+    verify_file_sha256,
 )
 
 
@@ -66,13 +71,26 @@ class RetinaFaceSCRFDDetector:
         model_path: str = "",
         confidence_threshold: float = 0.45,
         nms_threshold: float = 0.40,
+        device: str = "cpu",
+        model_revision: str = "",
+        expected_sha256: str = "",
+        allow_non_commercial: bool = True,
     ) -> None:
         self.model_id = model_id
         self.model_path = model_path
+        self.model_revision = model_revision.strip()
+        self.expected_sha256 = expected_sha256.strip()
+        self.requested_device = device
+        self.active_device = "cpu"
+        self.allow_non_commercial = allow_non_commercial
+        self.is_non_commercial_weights = not bool(model_path.strip())
+        if not self.is_non_commercial_weights:
+            self.license_name = "Custom Local Checkpoint (verify weight license)"
         self.version = Path(model_path).name if model_path else "insightface-scrfd-det_10g"
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
 
+        self._lock = threading.RLock()
         self._session: Any = None
         self._input_name: str | None = None
         self._center_cache: dict[tuple[int, int, int], np.ndarray] = {}
@@ -92,68 +110,91 @@ class RetinaFaceSCRFDDetector:
         os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
         from huggingface_hub import hf_hub_download
 
-        downloaded = hf_hub_download(
-            repo_id=self.model_id,
-            subfolder="insightface/models/buffalo_l",
-            filename="det_10g.onnx",
-        )
+        kwargs: dict[str, Any] = {
+            "repo_id": self.model_id,
+            "subfolder": "insightface/models/buffalo_l",
+            "filename": "det_10g.onnx",
+        }
+        if self.model_revision:
+            kwargs["revision"] = self.model_revision
+        downloaded = hf_hub_download(**kwargs)
         return Path(downloaded)
 
     def load(self) -> FaceDetectorHealth:
         """Load ONNX Runtime session for SCRFD face detection only."""
-        try:
-            import onnxruntime as ort
+        with self._lock:
+            if self.is_non_commercial_weights and not self.allow_non_commercial:
+                self._session = None
+                self._input_name = None
+                self._status = "unavailable"
+                self._detail = (
+                    "Blocked in non-development mode: default InsightFace buffalo_l weights are "
+                    "non-commercial research only. Supply FACE_DETECTOR_MODEL_PATH with "
+                    "commercially licensed weights or set ALLOW_NON_COMMERCIAL_MODELS=true after legal review."
+                )
+                return self.health()
 
-            onnx_path = self._resolve_onnx_path()
-            sess = ort.InferenceSession(
-                str(onnx_path), providers=["CPUExecutionProvider"]
-            )
-            self._session = sess
-            self._input_name = sess.get_inputs()[0].name
-            self._status = "ready"
-            self._detail = (
-                f"Loaded {onnx_path.name} (detection-only, no recognition embeddings)."
-            )
-        except Exception as exc:
-            self._session = None
-            self._input_name = None
-            self._status = "unavailable"
-            self._detail = f"Failed to load SCRFD face detector: {exc}"
-        return self.health()
+            try:
+                import onnxruntime as ort
+
+                onnx_path = self._resolve_onnx_path()
+                digest = verify_file_sha256(onnx_path, self.expected_sha256)
+                providers, active_dev = resolve_ort_execution_providers(
+                    self.requested_device, ort.get_available_providers()
+                )
+                sess = ort.InferenceSession(str(onnx_path), providers=providers)
+                self._session = sess
+                self._input_name = sess.get_inputs()[0].name
+                self.active_device = active_dev
+                self._status = "ready"
+                self._detail = (
+                    f"Loaded {onnx_path.name} on {active_dev} (sha256:{digest[:12]}; "
+                    "detection-only, no recognition embeddings)."
+                )
+            except Exception as exc:
+                self._session = None
+                self._input_name = None
+                self._status = "unavailable"
+                self._detail = f"Failed to load SCRFD face detector: {exc}"
+            return self.health()
 
     def is_ready(self) -> bool:
-        return (
-            self._status == "ready"
-            and self._session is not None
-            and self._input_name is not None
-        )
+        with self._lock:
+            return (
+                self._status == "ready"
+                and self._session is not None
+                and self._input_name is not None
+            )
 
     def health(self) -> FaceDetectorHealth:
-        return FaceDetectorHealth(
-            name=self.name,
-            provider=self.provider,
-            version=self.version,
-            license_name=self.license_name,
-            device="cpu",
-            status=self._status,  # type: ignore[arg-type]
-            avg_latency_ms=(
-                round(self._avg_latency_ms, 2)
-                if self._avg_latency_ms is not None
-                else None
-            ),
-            detail=self._detail,
-        )
+        with self._lock:
+            return FaceDetectorHealth(
+                name=self.name,
+                provider=self.provider,
+                version=self.version,
+                license_name=self.license_name,
+                device=self.active_device,
+                status=self._status,  # type: ignore[arg-type]
+                avg_latency_ms=(
+                    round(self._avg_latency_ms, 2)
+                    if self._avg_latency_ms is not None
+                    else None
+                ),
+                detail=self._detail,
+            )
 
     def _anchor_centers(self, feat_h: int, feat_w: int, stride: int) -> np.ndarray:
         key = (feat_h, feat_w, stride)
-        cached = self._center_cache.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._center_cache.get(key)
+            if cached is not None:
+                return cached
         gx, gy = np.meshgrid(np.arange(feat_w), np.arange(feat_h))
         centers = np.stack([gx, gy], axis=-1).astype(np.float32)
         centers = (centers * stride).reshape((-1, 2))
         centers = np.stack([centers] * self._NUM_ANCHORS, axis=1).reshape((-1, 2))
-        self._center_cache[key] = centers
+        with self._lock:
+            self._center_cache[key] = centers
         return centers
 
     def decode_outputs(
@@ -265,14 +306,17 @@ class RetinaFaceSCRFDDetector:
         )
 
         started = time.perf_counter()
-        assert self._session is not None and self._input_name is not None
-        outputs = self._session.run(None, {self._input_name: blob})
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        self._avg_latency_ms = (
-            elapsed_ms
-            if self._avg_latency_ms is None
-            else (0.8 * self._avg_latency_ms + 0.2 * elapsed_ms)
-        )
+        with self._lock:
+            if not self.is_ready():
+                raise FaceDetectorUnavailableError(self._detail)
+            assert self._session is not None and self._input_name is not None
+            outputs = self._session.run(None, {self._input_name: blob})
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self._avg_latency_ms = (
+                elapsed_ms
+                if self._avg_latency_ms is None
+                else (0.8 * self._avg_latency_ms + 0.2 * elapsed_ms)
+            )
 
         thresh = (
             confidence_threshold

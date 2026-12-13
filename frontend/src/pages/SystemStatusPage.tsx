@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { Box, Gauge, Sliders } from "lucide-react";
+import { Box, ClipboardList, Gauge, Sliders } from "lucide-react";
 import { StatusPill } from "../components/StatusPill";
+import { apiClient } from "../services/apiClient";
 import type {
   ActionModelHealthResponse,
+  AuditSummaryItem,
   BenchmarkReport,
   DetectorHealthResponse,
   FaceDetectorHealthResponse,
@@ -57,6 +59,29 @@ export function SystemStatusPage({
   );
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AuditSummaryItem[]>([]);
+  const [auditFilter, setAuditFilter] = useState("");
+  const [auditBusy, setAuditBusy] = useState(false);
+
+  const loadAuditLogs = async (prefix?: string) => {
+    setAuditBusy(true);
+    setLoadError(null);
+    try {
+      const rows = await apiClient.listAuditLogs({
+        action_prefix: (prefix ?? auditFilter).trim() || undefined,
+        limit: 50,
+      });
+      setAuditLogs(rows);
+      setAuditOpen(true);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Unable to load audit logs"
+      );
+    } finally {
+      setAuditBusy(false);
+    }
+  };
 
   const [settingsDraft, setSettingsDraft] = useState<{
     confThresh?: number;
@@ -422,6 +447,81 @@ export function SystemStatusPage({
           )}
         </section>
       )}
+
+      <section
+        aria-labelledby="audit-trail-heading"
+        className="rounded-xl border border-[#DBEAFE] bg-white p-5 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ClipboardList className="h-5 w-5 text-[#1D4ED8]" aria-hidden="true" />
+            <div>
+              <h2 id="audit-trail-heading" className="text-base font-bold text-[#0A0A0A]">
+                Security Audit Trail
+              </h2>
+              <p className="text-xs text-[#1E3A8A]">
+                Inspect recent evidence access, configuration updates, login activity, and retention purges.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              aria-label="Filter audit logs by action prefix"
+              placeholder="Action filter (e.g. evidence, auth)"
+              value={auditFilter}
+              onChange={(e) => setAuditFilter(e.target.value)}
+              className="rounded-lg border border-[#BFDBFE] bg-white px-2.5 py-1.5 text-xs"
+            />
+            <button
+              type="button"
+              disabled={auditBusy}
+              onClick={() => void loadAuditLogs(auditFilter)}
+              className="rounded-lg border border-[#0A0A0A] bg-white px-3 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-[#EFF6FF] disabled:opacity-50"
+            >
+              {auditBusy ? "Loading..." : auditOpen ? "Refresh Logs" : "View Audit Logs"}
+            </button>
+          </div>
+        </div>
+
+        {auditOpen && (
+          <div className="overflow-x-auto border-t border-[#DBEAFE] pt-3">
+            {auditLogs.length === 0 ? (
+              <p className="text-xs text-[#1E3A8A]">No matching audit log entries found.</p>
+            ) : (
+              <table className="min-w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#DBEAFE] text-[#1E3A8A]">
+                    <th className="py-1.5 pr-3 font-bold">Time</th>
+                    <th className="py-1.5 pr-3 font-bold">Actor</th>
+                    <th className="py-1.5 pr-3 font-bold">Action</th>
+                    <th className="py-1.5 font-bold">Resource</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFF6FF]">
+                  {auditLogs.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="py-1.5 pr-3 font-mono text-[11px] text-[#1E3A8A]">
+                        {new Date(entry.created_at).toLocaleString()}
+                      </td>
+                      <td className="py-1.5 pr-3 font-semibold text-[#0A0A0A]">
+                        {entry.actor_label}
+                      </td>
+                      <td className="py-1.5 pr-3 font-mono text-[#1D4ED8]">
+                        {entry.action}
+                      </td>
+                      <td className="py-1.5 font-mono text-[11px] text-[#0A0A0A]">
+                        {entry.resource_type}
+                        {entry.resource_id ? ` (${entry.resource_id.slice(0, 8)}...)` : ""}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

@@ -1,10 +1,20 @@
 """Pydantic schemas for camera configuration and status."""
 
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.core.config import REPO_ROOT, get_settings
+from app.core.security import validate_stream_url
+
+
+def _resolve_allowed_media_root() -> Path:
+    cfg = get_settings()
+    raw = Path(cfg.STORAGE_ROOT)
+    return raw if raw.is_absolute() else (REPO_ROOT / raw).resolve(strict=False)
 
 
 class CameraZoneResponse(BaseModel):
@@ -35,6 +45,18 @@ class CameraCreate(BaseModel):
     resolution_width: int | None = Field(default=None, ge=160, le=7680)
     resolution_height: int | None = Field(default=None, ge=120, le=4320)
 
+    @model_validator(mode="after")
+    def validate_camera_source(self) -> "CameraCreate":
+        if self.stream_url is not None:
+            cfg = get_settings()
+            self.stream_url = validate_stream_url(
+                self.stream_url,
+                self.stream_type,
+                allowed_file_root=_resolve_allowed_media_root(),
+                allowed_extensions=cfg.ALLOWED_VIDEO_EXTENSIONS,
+            )
+        return self
+
 
 class CameraUpdate(BaseModel):
     """Partial update schema for camera settings."""
@@ -45,6 +67,18 @@ class CameraUpdate(BaseModel):
     stream_url: str | None = Field(default=None, max_length=512)
     is_enabled: bool | None = None
     fps_target: int | None = Field(default=None, ge=1, le=30)
+
+    @model_validator(mode="after")
+    def validate_partial_source(self) -> "CameraUpdate":
+        if self.stream_url is not None and self.stream_type is not None:
+            cfg = get_settings()
+            self.stream_url = validate_stream_url(
+                self.stream_url,
+                self.stream_type,
+                allowed_file_root=_resolve_allowed_media_root(),
+                allowed_extensions=cfg.ALLOWED_VIDEO_EXTENSIONS,
+            )
+        return self
 
 
 class CameraResponse(BaseModel):

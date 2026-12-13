@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.providers.detectors import DetectionBox, DetectorHealth, RTDetrV2Detector
 from app.services.detection_service import detection_manager
@@ -123,7 +124,7 @@ async def test_models_health_and_503_when_detector_not_loaded(
 
 @pytest.mark.asyncio
 async def test_video_detection_persistence_filtering_and_annotated_frame(
-    client: AsyncClient, tmp_path: Path
+    client: AsyncClient, db_session: AsyncSession, tmp_path: Path
 ) -> None:
     """Running detection on an uploaded video must persist detections and annotate frames."""
     original_provider = detection_manager.get_provider()
@@ -154,6 +155,15 @@ async def test_video_detection_persistence_filtering_and_annotated_frame(
         )
         assert query_person.status_code == 200
         assert len(query_person.json()) == 3
+
+        from uuid import UUID
+        from app.services import detection_service
+
+        frame0_rows = await detection_service.list_detections(
+            db=db_session, video_id=UUID(vid_id), frame_index=0
+        )
+        assert len(frame0_rows) == 2
+        assert all(d.frame_index == 0 for d in frame0_rows)
 
         annotated = await client.get(f"/api/v1/videos/{vid_id}/frames/0?annotate=true")
         assert annotated.status_code == 200

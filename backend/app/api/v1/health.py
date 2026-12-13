@@ -1,12 +1,13 @@
 """Health, system status, and overview endpoints."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthenticatedActor, require_roles
 from app.core.config import Settings, get_settings
 from app.database.session import get_db
 from app.schemas.system import (
+    AuditLogEntry,
     HealthResponse,
     OverviewMetricsResponse,
     SystemSettingsResponse,
@@ -81,3 +82,23 @@ async def update_system_settings(
     updates = payload.model_dump(exclude_unset=True)
     await system_service.save_runtime_settings(db, settings, updates, actor=actor)
     return _build_settings_response(settings)
+
+
+@router.get("/system/audit-logs", response_model=list[AuditLogEntry])
+async def get_audit_logs(
+    action_prefix: str | None = Query(default=None, max_length=64),
+    resource_type: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "reviewer")),
+    db: AsyncSession = Depends(get_db),
+) -> list[AuditLogEntry]:
+    """List immutable security and evidence-access audit logs (admin/reviewer only)."""
+    rows = await system_service.list_audit_logs(
+        db=db,
+        action_prefix=action_prefix,
+        resource_type=resource_type,
+        limit=limit,
+        offset=offset,
+    )
+    return [AuditLogEntry.model_validate(r) for r in rows]

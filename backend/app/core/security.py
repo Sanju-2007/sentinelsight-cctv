@@ -3,10 +3,94 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
+from pathlib import Path
 import secrets
 from urllib.parse import urlparse, urlunparse
 
 _ENC_PREFIX = "enc:v1:"
+_ALLOWED_REMOTE_SCHEMES = frozenset({"rtsp", "rtsps", "http", "https"})
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+
+
+def validate_stream_url(
+    stream_url: str | None,
+    stream_type: str,
+    allowed_file_root: Path | None = None,
+    allowed_extensions: tuple[str, ...] = (".mp4", ".mov", ".avi", ".mkv", ".webm"),
+) -> str | None:
+    """Validate camera stream URLs against SSRF, metadata probes, and arbitrary file reads."""
+    if stream_url is None:
+        return None
+    cleaned = stream_url.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ch in "\r\n" for ch in cleaned):
+        raise ValueError("Stream URL contains invalid control characters.")
+
+    if stream_type == "upload":
+        raise ValueError(
+            "Cameras with stream_type='upload' must not define a stream_url."
+        )
+
+    if stream_type == "file":
+        raw_path = cleaned
+        if "://" in cleaned:
+            parsed = urlparse(cleaned)
+            if parsed.scheme.lower() != "file":
+                raise ValueError(
+                    "Cameras with stream_type='file' only accept local storage paths or file:// URIs."
+                )
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                raise ValueError("Remote UNC/network file hosts are not allowed.")
+            raw_path = parsed.path
+
+        root = (allowed_file_root or Path(".").resolve()).resolve(strict=False)
+        candidate = Path(raw_path)
+        resolved = (
+            candidate.resolve(strict=False)
+            if candidate.is_absolute()
+            else (root / candidate).resolve(strict=False)
+        )
+        if not resolved.is_relative_to(root):
+            raise ValueError(
+                "Local file camera sources must reside inside configured storage root."
+            )
+        if resolved.suffix.lower() not in allowed_extensions:
+            raise ValueError(
+                f"Local file camera source must use a supported video extension ({', '.join(allowed_extensions)})."
+            )
+        return str(resolved)
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_REMOTE_SCHEMES:
+        raise ValueError(
+            "Camera stream_url must use rtsp://, rtsps://, http://, or https://."
+        )
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Camera stream_url must include a valid hostname or IP address.")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Host '{host}' is blocked by security policy.")
+
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return cleaned
+
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        raise ValueError("Link-local, multicast, or unspecified IP targets are blocked.")
+    if str(ip_obj) == "fd00:ec2::254":
+        raise ValueError("Cloud metadata IP addresses are blocked.")
+    return cleaned
 
 
 def mask_stream_url(stream_url: str | None) -> str | None:

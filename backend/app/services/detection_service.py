@@ -12,6 +12,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import get_settings
 from app.database.base import utc_now
 from app.models import AuditLog, Detection, ModelRegistry, UploadedVideo
@@ -22,6 +23,7 @@ from app.providers.detectors import (
     RTDetrV2Detector,
 )
 from app.schemas.detection import DetectionRecordResponse, VideoDetectResponse
+from app.services.storage_service import storage_manager
 from app.services.video_service import get_video_or_404
 
 
@@ -68,6 +70,7 @@ class DetectionManager:
             device=settings.COMPUTE_DEVICE,
             confidence_threshold=settings.DETECTOR_CONFIDENCE_THRESHOLD,
             custom_classes_path=settings.DETECTOR_CUSTOM_CLASSES_PATH,
+            model_revision=settings.DETECTOR_MODEL_REVISION,
         )
 
     def set_provider(self, provider: ObjectDetectorProvider) -> None:
@@ -133,41 +136,42 @@ async def sync_detector_registry(db: AsyncSession) -> ModelRegistry:
 
 
 def run_video_frames_inference(
-    video_path: Path,
+    video_path: Path | str,
     indices: list[int],
     confidence_threshold: float | None,
 ) -> tuple[list[tuple[int, float, list[DetectionBox]]], float]:
     """Synchronously decode sampled frames and run detector inference in a worker thread."""
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        cap.release()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to open video file for object detection.",
-        )
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    results: list[tuple[int, float, list[DetectionBox]]] = []
-    started_all = time.perf_counter()
-
-    try:
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                continue
-            ts_sec = (idx / fps) if fps > 0 else 0.0
-            boxes = detection_manager.detect(
-                frame, confidence_threshold=confidence_threshold
+    with storage_manager.get_backend().local_file_path(str(video_path)) as local_path:
+        cap = cv2.VideoCapture(str(local_path))
+        if not cap.isOpened():
+            cap.release()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Unable to open video file for object detection.",
             )
-            results.append((idx, ts_sec, boxes))
-    finally:
-        cap.release()
 
-    avg_ms = (
-        round(((time.perf_counter() - started_all) * 1000.0) / max(len(results), 1), 2)
-    )
-    return results, avg_ms
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        results: list[tuple[int, float, list[DetectionBox]]] = []
+        started_all = time.perf_counter()
+
+        try:
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    continue
+                ts_sec = (idx / fps) if fps > 0 else 0.0
+                boxes = detection_manager.detect(
+                    frame, confidence_threshold=confidence_threshold
+                )
+                results.append((idx, ts_sec, boxes))
+        finally:
+            cap.release()
+
+        avg_ms = (
+            round(((time.perf_counter() - started_all) * 1000.0) / max(len(results), 1), 2)
+        )
+        return results, avg_ms
 
 
 async def detect_objects_in_video(
@@ -175,6 +179,7 @@ async def detect_objects_in_video(
     video_id: UUID,
     sample_count: int = 8,
     confidence_threshold: float | None = None,
+    actor: AuthenticatedActor | None = None,
 ) -> VideoDetectResponse:
     """Run real object detection across sampled frames of an uploaded video and persist rows."""
     if not detection_manager.is_ready():
@@ -197,7 +202,7 @@ async def detect_objects_in_video(
 
     inferred, avg_ms = await asyncio.to_thread(
         run_video_frames_inference,
-        Path(video.storage_path),
+        video.storage_path,
         indices,
         confidence_threshold,
     )
@@ -227,7 +232,7 @@ async def detect_objects_in_video(
 
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="video.detection_executed",
             resource_type="video",
             resource_id=str(video.id),
@@ -260,6 +265,7 @@ async def list_detections(
     video_id: UUID | None = None,
     class_name: str | None = None,
     min_confidence: float | None = None,
+    frame_index: int | None = None,
     limit: int = 200,
 ) -> list[Detection]:
     """Query persisted detections from PostgreSQL."""
@@ -272,6 +278,8 @@ async def list_detections(
         stmt = stmt.where(Detection.class_name == class_name.upper())
     if min_confidence is not None:
         stmt = stmt.where(Detection.confidence >= min_confidence)
+    if frame_index is not None:
+        stmt = stmt.where(Detection.frame_index == frame_index)
     stmt = stmt.limit(min(max(limit, 1), 1000))
     res = await db.execute(stmt)
     return list(res.scalars().all())

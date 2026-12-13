@@ -22,11 +22,17 @@ export function IncidentsPage({
   const catFilterId = useId();
   const statusFilterId = useId();
   const camFilterId = useId();
+  const startFilterId = useId();
+  const endFilterId = useId();
   const notesId = useId();
 
   const [categoryFilter, setCategoryFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [cameraFilter, setCameraFilter] = useState("");
+  const [startTimeFilter, setStartTimeFilter] = useState("");
+  const [endTimeFilter, setEndTimeFilter] = useState("");
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 20;
 
   const [selectedId, setSelectedId] = useState<string>("");
   const [detailState, setDetailState] = useState<IncidentDetail | null>(null);
@@ -35,16 +41,26 @@ export function IncidentsPage({
   const [error, setError] = useState<string | null>(null);
   const [revealedFaces, setRevealedFaces] = useState<Record<string, boolean>>({});
 
-  const filteredIncidents = useMemo(
-    () =>
-      incidents.filter((inc) => {
-        if (categoryFilter && inc.event_category !== categoryFilter) return false;
-        if (statusFilter && inc.review_status !== statusFilter) return false;
-        if (cameraFilter && inc.camera_id !== cameraFilter) return false;
-        return true;
-      }),
-    [incidents, categoryFilter, statusFilter, cameraFilter]
-  );
+  const filteredIncidents = useMemo(() => {
+    const startMs = startTimeFilter ? new Date(startTimeFilter).getTime() : null;
+    const endMs = endTimeFilter ? new Date(endTimeFilter).getTime() : null;
+    return incidents.filter((inc) => {
+      if (categoryFilter && inc.event_category !== categoryFilter) return false;
+      if (statusFilter && inc.review_status !== statusFilter) return false;
+      if (cameraFilter && inc.camera_id !== cameraFilter) return false;
+      const incMs = new Date(inc.started_at).getTime();
+      if (startMs !== null && !Number.isNaN(startMs) && incMs < startMs) return false;
+      if (endMs !== null && !Number.isNaN(endMs) && incMs > endMs) return false;
+      return true;
+    });
+  }, [incidents, categoryFilter, statusFilter, cameraFilter, startTimeFilter, endTimeFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredIncidents.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedIncidents = useMemo(() => {
+    const startIdx = (safePage - 1) * PAGE_SIZE;
+    return filteredIncidents.slice(startIdx, startIdx + PAGE_SIZE);
+  }, [filteredIncidents, safePage]);
 
   const activeSelectedId = useMemo(() => {
     if (selectedId && filteredIncidents.some((i) => i.id === selectedId)) {
@@ -118,7 +134,7 @@ export function IncidentsPage({
       {/* Filters */}
       <section
         aria-label="Incident Filters"
-        className="grid grid-cols-1 gap-3 rounded-xl border border-[#DBEAFE] bg-[#F4F8FF] p-4 sm:grid-cols-4"
+        className="grid grid-cols-1 gap-3 rounded-xl border border-[#DBEAFE] bg-[#F4F8FF] p-4 sm:grid-cols-2 lg:grid-cols-6"
       >
         <div>
           <label htmlFor={catFilterId} className="block text-xs font-bold text-[#0A0A0A]">
@@ -127,7 +143,10 @@ export function IncidentsPage({
           <select
             id={catFilterId}
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
+            onChange={(e) => {
+              setCategoryFilter(e.target.value);
+              setPage(1);
+            }}
             className="mt-1 w-full rounded-lg border border-[#BFDBFE] bg-white px-3 py-1.5 text-xs font-medium"
           >
             <option value="">All Categories</option>
@@ -136,6 +155,10 @@ export function IncidentsPage({
             <option value="unattended_object_detected">Unattended Object</option>
             <option value="possible_person_fall">Possible Person Fall</option>
             <option value="unusual_shelf_interaction">Unusual Shelf Interaction</option>
+            <option value="zone_dwell_detected">Extended Stay in Zone</option>
+            <option value="holding_object_detected">Holding Object Detected</option>
+            <option value="suspicious_activity_detected">Suspicious Activity</option>
+            <option value="possible_physical_altercation">Possible Physical Altercation</option>
           </select>
         </div>
 
@@ -146,7 +169,10 @@ export function IncidentsPage({
           <select
             id={statusFilterId}
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
             className="mt-1 w-full rounded-lg border border-[#BFDBFE] bg-white px-3 py-1.5 text-xs font-medium"
           >
             <option value="">All Statuses</option>
@@ -165,7 +191,10 @@ export function IncidentsPage({
           <select
             id={camFilterId}
             value={cameraFilter}
-            onChange={(e) => setCameraFilter(e.target.value)}
+            onChange={(e) => {
+              setCameraFilter(e.target.value);
+              setPage(1);
+            }}
             className="mt-1 w-full rounded-lg border border-[#BFDBFE] bg-white px-3 py-1.5 text-xs font-medium"
           >
             <option value="">All Cameras</option>
@@ -177,6 +206,38 @@ export function IncidentsPage({
           </select>
         </div>
 
+        <div>
+          <label htmlFor={startFilterId} className="block text-xs font-bold text-[#0A0A0A]">
+            From Date &amp; Time
+          </label>
+          <input
+            id={startFilterId}
+            type="datetime-local"
+            value={startTimeFilter}
+            onChange={(e) => {
+              setStartTimeFilter(e.target.value);
+              setPage(1);
+            }}
+            className="mt-1 w-full rounded-lg border border-[#BFDBFE] bg-white px-2.5 py-1.5 text-xs font-medium"
+          />
+        </div>
+
+        <div>
+          <label htmlFor={endFilterId} className="block text-xs font-bold text-[#0A0A0A]">
+            To Date &amp; Time
+          </label>
+          <input
+            id={endFilterId}
+            type="datetime-local"
+            value={endTimeFilter}
+            onChange={(e) => {
+              setEndTimeFilter(e.target.value);
+              setPage(1);
+            }}
+            className="mt-1 w-full rounded-lg border border-[#BFDBFE] bg-white px-2.5 py-1.5 text-xs font-medium"
+          />
+        </div>
+
         <div className="flex items-end">
           <button
             type="button"
@@ -184,6 +245,9 @@ export function IncidentsPage({
               setCategoryFilter("");
               setStatusFilter("");
               setCameraFilter("");
+              setStartTimeFilter("");
+              setEndTimeFilter("");
+              setPage(1);
             }}
             className="w-full rounded-lg border border-[#0A0A0A] bg-white px-3 py-1.5 text-xs font-semibold text-[#0A0A0A] hover:bg-[#EFF6FF]"
           >
@@ -219,7 +283,7 @@ export function IncidentsPage({
             className="space-y-2.5 lg:col-span-2"
           >
             <ul className="space-y-2.5 max-h-[760px] overflow-y-auto pr-1">
-              {filteredIncidents.map((inc) => {
+              {pagedIncidents.map((inc) => {
                 const isSelected = inc.id === detail?.id;
                 return (
                   <li key={inc.id}>
@@ -267,6 +331,29 @@ export function IncidentsPage({
                 );
               })}
             </ul>
+            {totalPages > 1 && (
+              <div className="flex items-center justify-between border-t border-[#DBEAFE] pt-2 text-xs">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="rounded-lg border border-[#0A0A0A] bg-white px-3 py-1 font-semibold text-[#0A0A0A] hover:bg-[#EFF6FF] disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <span className="font-mono text-[#1E3A8A]">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="rounded-lg border border-[#0A0A0A] bg-white px-3 py-1 font-semibold text-[#0A0A0A] hover:bg-[#EFF6FF] disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Incident Details */}
@@ -324,8 +411,8 @@ export function IncidentsPage({
                       Browser video playback unsupported.
                     </video>
                   ) : (
-                    <div className="flex aspect-video items-center justify-center rounded-lg bg-[#0A0A0A] text-xs text-white">
-                      No clip captured
+                    <div className="flex aspect-video items-center justify-center rounded-lg bg-[#0A0A0A] px-3 text-center text-xs text-white">
+                      No clip available (or restricted to authorized reviewers)
                     </div>
                   )}
                 </div>

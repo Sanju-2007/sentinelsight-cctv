@@ -1,6 +1,8 @@
 """Bounded CCTV video ingestion service with FPS sampling and stream reconnection (Phase 2)."""
 
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, UTC
 import logging
@@ -19,7 +21,18 @@ from app.schemas.camera import (
     CameraIngestionStatusResponse,
 )
 from app.services.detection_service import detection_manager, draw_detections_on_frame
+from app.services.storage_service import is_remote_uri, storage_manager
 from app.services.tracking_service import create_tracker_instance, draw_tracks_on_frame
+
+
+@contextmanager
+def _resolve_capture_source(source: str) -> Iterator[str]:
+    """Yield a cv2.VideoCapture-compatible source string (materializing s3:// objects)."""
+    if is_remote_uri(source):
+        with storage_manager.get_backend().local_file_path(source) as local_path:
+            yield str(local_path)
+    else:
+        yield source
 
 logger = logging.getLogger("sentinelsight.ingestion")
 
@@ -63,50 +76,60 @@ def probe_camera_source(
         )
 
     started = time.perf_counter()
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        cap.release()
+    try:
+        with _resolve_capture_source(source) as capture_src:
+            cap = cv2.VideoCapture(capture_src)
+            if not cap.isOpened():
+                cap.release()
+                return CameraConnectionTestResponse(
+                    camera_id=camera_id,
+                    camera_code=camera_code,
+                    reachable=False,
+                    status="error",
+                    detail=_sanitize_error(
+                        f"Failed to open stream source {mask_stream_url(source)}.", source
+                    ),
+                )
+
+            try:
+                ret, frame = cap.read()
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                if not ret or frame is None:
+                    return CameraConnectionTestResponse(
+                        camera_id=camera_id,
+                        camera_code=camera_code,
+                        reachable=False,
+                        status="error",
+                        latency_ms=elapsed_ms,
+                        detail="Stream opened, but failed to decode an initial frame.",
+                    )
+
+                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or frame.shape[1])
+                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or frame.shape[0])
+                fps_raw = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                fps = round(fps_raw, 2) if fps_raw > 0 else None
+
+                return CameraConnectionTestResponse(
+                    camera_id=camera_id,
+                    camera_code=camera_code,
+                    reachable=True,
+                    status="connected",
+                    latency_ms=elapsed_ms,
+                    resolution_width=width,
+                    resolution_height=height,
+                    fps=fps,
+                    detail=f"Stream reachable ({width}x{height}).",
+                )
+            finally:
+                cap.release()
+    except Exception as exc:
         return CameraConnectionTestResponse(
             camera_id=camera_id,
             camera_code=camera_code,
             reachable=False,
             status="error",
-            detail=_sanitize_error(
-                f"Failed to open stream source {mask_stream_url(source)}.", source
-            ),
+            detail=_sanitize_error(f"Failed to probe source: {exc}", source),
         )
-
-    try:
-        ret, frame = cap.read()
-        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        if not ret or frame is None:
-            return CameraConnectionTestResponse(
-                camera_id=camera_id,
-                camera_code=camera_code,
-                reachable=False,
-                status="error",
-                latency_ms=elapsed_ms,
-                detail="Stream opened, but failed to decode an initial frame.",
-            )
-
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or frame.shape[1])
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or frame.shape[0])
-        fps_raw = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        fps = round(fps_raw, 2) if fps_raw > 0 else None
-
-        return CameraConnectionTestResponse(
-            camera_id=camera_id,
-            camera_code=camera_code,
-            reachable=True,
-            status="connected",
-            latency_ms=elapsed_ms,
-            resolution_width=width,
-            resolution_height=height,
-            fps=fps,
-            detail=f"Stream reachable ({width}x{height}).",
-        )
-    finally:
-        cap.release()
 
 
 class CameraIngestionWorker:
@@ -221,7 +244,20 @@ class CameraIngestionWorker:
         backoff_attempt = 0
 
         while not self._stop_event.is_set():
-            cap = cv2.VideoCapture(self.source)
+            try:
+                with _resolve_capture_source(self.source) as capture_src:
+                    cap = cv2.VideoCapture(capture_src)
+            except Exception as exc:
+                backoff_attempt += 1
+                self.reconnect_attempts += 1
+                self.status = "reconnecting"
+                self.last_error = _sanitize_error(
+                    f"Stream unavailable ({exc}). Retrying...",
+                    self.source,
+                )
+                delay = min(2 ** min(backoff_attempt - 1, 4), self.max_reconnect_delay_sec)
+                self._stop_event.wait(timeout=delay)
+                continue
             if not cap.isOpened():
                 cap.release()
                 backoff_attempt += 1

@@ -391,6 +391,22 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
             { status: 200 }
           );
         }
+        if (url.includes("/system/audit-logs")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "aud-1",
+                actor_label: "admin@store.local",
+                action: "evidence.accessed",
+                resource_type: "evidence_asset",
+                resource_id: "33333333-3333-3333-3333-333333333333",
+                details: {},
+                created_at: "2026-12-10T06:05:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
         if (url.endsWith("/incidents")) {
           return new Response(
             JSON.stringify([
@@ -713,5 +729,79 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
     expect(
       screen.queryByRole("button", { name: /Approve & Turn On Rule/i })
     ).not.toBeInTheDocument();
+  });
+
+  it("prompts for sign in cleanly without error banner when AUTH_REQUIRED=true and unauthenticated", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify(mockHealth), { status: 200 });
+      }
+      if (url.endsWith("/auth/status")) {
+        return new Response(
+          JSON.stringify({
+            auth_required: true,
+            has_users: true,
+            current_user: {
+              email: null,
+              full_name: null,
+              role: null,
+              is_authenticated: false,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ detail: "Authentication required." }), {
+        status: 401,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    expect(
+      await screen.findByText(/Authentication is required to view surveillance cameras/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /Operator Sign In/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Unable to load live metrics/i)
+    ).not.toBeInTheDocument();
+
+    const calledUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(calledUrls.some((u) => u.endsWith("/overview"))).toBe(false);
+    expect(calledUrls.some((u) => u.endsWith("/incidents"))).toBe(false);
+  });
+
+  it("supports date/time filters and extended categories on Alerts and loads Security Audit Trail on Settings", async () => {
+    window.location.hash = "#incidents";
+    render(<App />);
+
+    const catSelect = await screen.findByLabelText("Event Category");
+    expect(
+      screen.getByRole("option", { name: /Extended Stay in Zone/i })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /Possible Physical Altercation/i })
+    ).toBeInTheDocument();
+
+    const fromInput = screen.getByLabelText(/From Date & Time/i);
+    fireEvent.change(fromInput, { target: { value: "2099-01-01T00:00" } });
+    expect(
+      await screen.findByText(/No alerts match the current filters/i)
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Clear Filters/i }));
+    expect(
+      await screen.findByRole("heading", { name: /possible item concealment/i })
+    ).toBeInTheDocument();
+    expect(catSelect).toHaveValue("");
+
+    fireEvent.click(screen.getAllByRole("link", { name: "Settings" })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: /View Audit Logs/i }));
+    expect(await screen.findByText("evidence.accessed")).toBeInTheDocument();
+    expect(screen.getByText("admin@store.local")).toBeInTheDocument();
   });
 });

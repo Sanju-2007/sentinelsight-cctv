@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import datetime, timedelta, UTC
-from pathlib import Path
 from uuid import UUID
 
 import cv2
@@ -11,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.auth import AuthenticatedActor, audit_actor_fields
 from app.core.config import get_settings
 from app.database.base import utc_now
 from app.models import AuditLog, Detection, ModelRegistry, Track, UploadedVideo
@@ -163,6 +163,7 @@ async def track_objects_in_video(
     video_id: UUID,
     sample_count: int = 12,
     confidence_threshold: float | None = None,
+    actor: AuthenticatedActor | None = None,
 ) -> VideoTrackResponse:
     """Run detection + ByteTrack over sampled video frames and persist tracks & linked detections."""
     if not detection_manager.is_ready():
@@ -185,7 +186,7 @@ async def track_objects_in_video(
 
     inferred, avg_ms = await asyncio.to_thread(
         run_video_frames_inference,
-        Path(video.storage_path),
+        video.storage_path,
         indices,
         confidence_threshold,
     )
@@ -293,7 +294,7 @@ async def track_objects_in_video(
 
     db.add(
         AuditLog(
-            actor_label="system-operator",
+            **audit_actor_fields(actor),
             action="video.tracking_executed",
             resource_type="video",
             resource_id=str(video.id),

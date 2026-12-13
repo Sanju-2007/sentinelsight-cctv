@@ -745,3 +745,280 @@ async def test_scrfd_face_detector_capture_and_privacy_controls(
         detection_manager.set_provider(orig_det)
         face_detector_manager.set_provider(orig_face)
 
+
+@pytest.mark.asyncio
+async def test_holding_and_table_placement_only_alert_when_specifically_ruled(
+    client: AsyncClient, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """Holding an object until video end or putting an object on a table must NOT alert unless explicitly ruled."""
+
+    class HoldingAndTableDetector:
+        """Frames 1-3: person holds bottle; Frames 4-6: sets bottle & box visibly on table."""
+
+        name = "Holding & Table Fixture"
+        provider = "test_fixture"
+        version = "holding-table-v1"
+        license_name = "MIT"
+
+        def __init__(self) -> None:
+            self._n = 0
+
+        def load(self) -> DetectorHealth:
+            return self.health()
+
+        def is_ready(self) -> bool:
+            return True
+
+        def health(self) -> DetectorHealth:
+            return DetectorHealth(
+                name=self.name,
+                provider=self.provider,
+                version=self.version,
+                license_name=self.license_name,
+                device="cpu",
+                status="ready",
+                avg_latency_ms=2.0,
+                detail="Holding and table fixture detector.",
+                supported_classes=["PERSON", "BOTTLE", "BOX"],
+            )
+
+        def detect(self, frame_bgr, confidence_threshold=None) -> list[DetectionBox]:
+            self._n += 1
+            if self._n <= 3:
+                return [
+                    DetectionBox("PERSON", "person", 0.95, (80, 40, 160, 210), self.version),
+                    DetectionBox("BOTTLE", "bottle", 0.88, (110, 110, 135, 160), self.version),
+                ]
+            return [
+                DetectionBox("PERSON", "person", 0.94, (40, 40, 115, 210), self.version),
+                DetectionBox("BOTTLE", "bottle", 0.87, (230, 140, 255, 195), self.version),
+                DetectionBox("BOX", "suitcase", 0.86, (255, 145, 300, 195), self.version),
+            ]
+
+    orig_det = detection_manager.get_provider()
+    detection_manager.set_provider(HoldingAndTableDetector())
+    nlp_manager.set_provider(None)
+
+    try:
+        mp4 = _create_sample_mp4(tmp_path / "hold_and_table.mp4", frames=6)
+        with mp4.open("rb") as f:
+            up = await client.post(
+                "/api/v1/videos/upload",
+                files={"file": ("hold_and_table.mp4", f, "video/mp4")},
+            )
+        vid_id = up.json()["id"]
+
+        # 1. With NO rules defined, holding a bottle + putting bottle/box on a table => 0 alerts!
+        no_rule_run = await client.post(
+            f"/api/v1/videos/{vid_id}/detect-incidents", json={"sample_count": 6}
+        )
+        assert no_rule_run.status_code == 200
+        assert no_rule_run.json()["incidents_created"] == 0
+
+        # 2. When user SPECIFICALLY defines & activates an object-holding / table rule => alerts raise!
+        hold_rule = await client.post(
+            "/api/v1/nlp/interpret",
+            json={
+                "prompt": "Alert me if someone is holding a bottle.",
+                "save_as_draft": True,
+            },
+        )
+        assert hold_rule.status_code == 200
+        assert hold_rule.json()["is_valid"] is True
+        assert hold_rule.json()["proposed_rule"]["event_type"] == "unusual_shelf_interaction"
+        hold_rule_id = hold_rule.json()["draft_rule"]["id"]
+        await client.post(f"/api/v1/rules/{hold_rule_id}/activate")
+
+        table_rule = await client.post(
+            "/api/v1/nlp/interpret",
+            json={
+                "prompt": "Alert me when a box is left unattended on the table.",
+                "save_as_draft": True,
+            },
+        )
+        assert table_rule.status_code == 200
+        assert table_rule.json()["is_valid"] is True
+        assert table_rule.json()["proposed_rule"]["event_type"] == "unattended_object"
+        table_rule_id = table_rule.json()["draft_rule"]["id"]
+        await client.post(f"/api/v1/rules/{table_rule_id}/activate")
+
+        detection_manager.set_provider(HoldingAndTableDetector())
+        ruled_run = await client.post(
+            f"/api/v1/videos/{vid_id}/detect-incidents", json={"sample_count": 6}
+        )
+        assert ruled_run.status_code == 200
+        assert ruled_run.json()["incidents_created"] >= 1
+
+        for a in (await db_session.execute(select(EvidenceAsset))).scalars().all():
+            Path(a.storage_uri).unlink(missing_ok=True)
+        await client.delete(f"/api/v1/videos/{vid_id}")
+        await client.delete(f"/api/v1/rules/{hold_rule_id}")
+        await client.delete(f"/api/v1/rules/{table_rule_id}")
+    finally:
+        detection_manager.set_provider(orig_det)
+
+
+@pytest.mark.asyncio
+async def test_list_incidents_avoids_n_plus_one_queries(db_session: AsyncSession) -> None:
+    """list_incidents must batch camera, track, and evidence queries rather than issuing N+1 queries."""
+    from uuid import uuid4
+    from sqlalchemy import event as sa_event
+    from app.models import Camera, Event, EvidenceAsset, Track
+    from app.services.incident_service import list_incidents
+
+    cam = Camera(
+        camera_code="CAM-BATCH-1",
+        name="Batch Query Cam",
+        location="Hallway",
+        stream_type="upload",
+    )
+    db_session.add(cam)
+    await db_session.flush()
+
+    trk = Track(
+        camera_id=cam.id,
+        local_track_label="Person #101",
+        trajectory_points=[],
+        confidence_avg=0.9,
+        interruption_count=0,
+        is_active=False,
+    )
+    db_session.add(trk)
+    await db_session.flush()
+
+    for idx in range(12):
+        ev = Event(
+            incident_code=f"INC-BATCH-{idx:02d}-{uuid4().hex[:4]}",
+            event_category="possible_restricted_area_entry",
+            camera_id=cam.id,
+            track_id=trk.id,
+            state="candidate",
+            review_status="pending_review",
+        )
+        db_session.add(ev)
+        await db_session.flush()
+        db_session.add(
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="snapshot",
+                storage_uri=f"/tmp/fake_snap_{idx}.jpg",
+                mime_type="image/jpeg",
+                face_blurred=True,
+            )
+        )
+    await db_session.commit()
+
+    query_count = 0
+    sync_engine = db_session.bind.sync_engine
+
+    def _count_queries(*_args, **_kwargs) -> None:
+        nonlocal query_count
+        query_count += 1
+
+    sa_event.listen(sync_engine, "before_cursor_execute", _count_queries)
+    try:
+        items = await list_incidents(db_session, limit=50)
+    finally:
+        sa_event.remove(sync_engine, "before_cursor_execute", _count_queries)
+
+    assert len(items) == 12
+    assert query_count <= 4, f"Expected constant batched queries (<=4), observed {query_count}"
+    assert all(item.camera_code == "CAM-BATCH-1" for item in items)
+    assert all(item.local_track_label == "Person #101" for item in items)
+    assert all(item.thumbnail_url is not None for item in items)
+
+    page1 = await list_incidents(db_session, limit=5, offset=0)
+    page2 = await list_incidents(db_session, limit=5, offset=5)
+    assert len(page1) == 5
+    assert len(page2) == 5
+    assert {i.id for i in page1}.isdisjoint({i.id for i in page2})
+
+
+@pytest.mark.asyncio
+async def test_ws_notifications_broadcast_after_db_commit(
+    client: AsyncClient, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """WebSocket notifications must fire only AFTER Postgres commits the incident & notification."""
+    from uuid import UUID
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.core.config import get_settings
+    from app.models import Event, Notification
+    from app.services.notification_service import ws_notification_manager
+
+    orig_det = detection_manager.get_provider()
+    orig_broadcast = ws_notification_manager.broadcast_json
+    observed_visible_in_new_conn: list[bool] = []
+    settings = get_settings()
+
+    async def spy_broadcast(payload: dict) -> None:
+        verify_engine = create_async_engine(settings.TEST_DATABASE_URL, echo=False)
+        try:
+            async_maker = async_sessionmaker(bind=verify_engine, expire_on_commit=False)
+            async with async_maker() as fresh_db:
+                ev_row = (
+                    await fresh_db.execute(
+                        select(Event).where(Event.id == UUID(payload["event_id"]))
+                    )
+                ).scalar_one_or_none()
+                notif_row = (
+                    await fresh_db.execute(
+                        select(Notification).where(
+                            Notification.id == UUID(payload["notification_id"])
+                        )
+                    )
+                ).scalar_one_or_none()
+                observed_visible_in_new_conn.append(
+                    ev_row is not None and notif_row is not None
+                )
+        finally:
+            await verify_engine.dispose()
+
+    ws_notification_manager.broadcast_json = spy_broadcast  # type: ignore[method-assign]
+    detection_manager.set_provider(IncidentFixtureDetector())
+
+    try:
+        cam_resp = await client.post(
+            "/api/v1/cameras",
+            json={
+                "camera_code": "CAM-WS-COMMIT",
+                "name": "WS Commit Cam",
+                "location": "Vault",
+                "stream_type": "upload",
+            },
+        )
+        cam_id = cam_resp.json()["id"]
+        await client.post(
+            f"/api/v1/cameras/{cam_id}/zones",
+            json={
+                "zone_key": "vault_zone",
+                "name": "Vault Restricted",
+                "zone_type": "restricted_area",
+                "polygon_points": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                "is_restricted": True,
+            },
+        )
+        mp4 = _create_sample_mp4(tmp_path / "ws_commit.mp4", frames=6)
+        with mp4.open("rb") as f:
+            up = await client.post(
+                "/api/v1/videos/upload",
+                data={"camera_id": cam_id},
+                files={"file": ("ws_commit.mp4", f, "video/mp4")},
+            )
+        vid_id = up.json()["id"]
+
+        run_resp = await client.post(
+            f"/api/v1/videos/{vid_id}/detect-incidents",
+            json={"sample_count": 6},
+        )
+        assert run_resp.status_code == 200
+        assert run_resp.json()["incidents_created"] >= 1
+        assert observed_visible_in_new_conn, "Expected at least one WS alert broadcast"
+        assert all(observed_visible_in_new_conn), (
+            "WS notification fired BEFORE Postgres commit became visible to other connections!"
+        )
+
+        await client.delete(f"/api/v1/videos/{vid_id}")
+    finally:
+        ws_notification_manager.broadcast_json = orig_broadcast  # type: ignore[method-assign]
+        detection_manager.set_provider(orig_det)
+

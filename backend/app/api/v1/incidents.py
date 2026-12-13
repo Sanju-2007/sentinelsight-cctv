@@ -27,7 +27,8 @@ async def list_incidents(
     start_time: datetime | None = Query(default=None),
     end_time: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+    offset: int = Query(default=0, ge=0),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> list[IncidentSummaryOut]:
     """List candidate incidents with parameterized filters."""
@@ -39,17 +40,23 @@ async def list_incidents(
         start_time=start_time,
         end_time=end_time,
         limit=limit,
+        offset=offset,
+        include_restricted_media=(actor.role != "viewer"),
     )
 
 
 @router.get("/{incident_id}", response_model=IncidentDetailOut)
 async def get_incident(
     incident_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> IncidentDetailOut:
     """Return full incident details, observations, evidence references, and reviews."""
-    return await incident_service.get_incident_detail(db=db, incident_id=incident_id)
+    return await incident_service.get_incident_detail(
+        db=db,
+        incident_id=incident_id,
+        include_restricted_media=(actor.role != "viewer"),
+    )
 
 
 @router.post("/{incident_id}/review", response_model=IncidentDetailOut)

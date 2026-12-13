@@ -81,6 +81,7 @@ export interface AuditSummaryItem {
   action: string;
   resource_type: string;
   resource_id: string | null;
+  details?: Record<string, unknown>;
   created_at: string;
 }
 

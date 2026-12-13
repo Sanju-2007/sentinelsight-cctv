@@ -56,8 +56,8 @@ def evaluate_checkpoint(checkpoint_dir: Path, manifest_path: Path, report_out: P
     """Run inference over a prepared test manifest using a saved VideoMAE checkpoint."""
     import cv2
     import numpy as np
-    from PIL import Image
     import torch
+    from PIL import Image
     from transformers import VideoMAEForVideoClassification
 
     try:
@@ -66,8 +66,10 @@ def evaluate_checkpoint(checkpoint_dir: Path, manifest_path: Path, report_out: P
         from transformers import VideoMAEImageProcessor as ProcessorCls
 
     items = json.loads(manifest_path.read_text(encoding="utf-8"))
-    processor = ProcessorCls.from_pretrained(checkpoint_dir)
-    model = VideoMAEForVideoClassification.from_pretrained(checkpoint_dir)
+    processor = ProcessorCls.from_pretrained(checkpoint_dir, trust_remote_code=False)
+    model = VideoMAEForVideoClassification.from_pretrained(
+        checkpoint_dir, trust_remote_code=False
+    )
     model.eval()
     num_frames = getattr(model.config, "num_frames", 16)
 

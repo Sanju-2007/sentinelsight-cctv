@@ -15,7 +15,6 @@ from app.core.config import Settings
 from app.models import AuditLog, EvidenceAsset
 from app.services.face_service import face_detector_manager
 from app.services.storage_service import storage_manager
-from app.services.video_service import resolve_storage_dir
 
 logger = logging.getLogger("sentinelsight.evidence")
 
@@ -67,23 +66,24 @@ def blur_faces_in_frame(frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
         return out, False
 
 
-def _read_video_frame(video_path: Path, frame_index: int) -> np.ndarray:
+def _read_video_frame(video_path: Path | str, frame_index: int) -> np.ndarray:
     """Decode a single frame at frame_index with fallback to frame 0."""
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(f"Unable to open video {video_path} for frame capture.")
-    try:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, float(max(0, frame_index)))
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+    with storage_manager.get_backend().local_file_path(str(video_path)) as local_path:
+        cap = cv2.VideoCapture(str(local_path))
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Unable to open video {video_path} for frame capture.")
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(max(0, frame_index)))
             ret, frame = cap.read()
-        if not ret or frame is None:
-            raise RuntimeError("No readable frame available for evidence capture.")
-        return frame
-    finally:
-        cap.release()
+            if not ret or frame is None:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                ret, frame = cap.read()
+            if not ret or frame is None:
+                raise RuntimeError("No readable frame available for evidence capture.")
+            return frame
+        finally:
+            cap.release()
 
 
 def _open_clip_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.VideoWriter:
@@ -98,16 +98,15 @@ def _open_clip_writer(path: Path, fps: float, size: tuple[int, int]) -> cv2.Vide
 
 
 def save_event_snapshot_from_video(
-    video_path: Path,
+    video_path: Path | str,
     frame_index: int,
     event_id: UUID,
     settings: Settings,
     bbox_xyxy: tuple[float, float, float, float] | None = None,
     label: str | None = None,
-) -> tuple[Path, bool]:
+) -> tuple[str, bool]:
     """Extract a snapshot JPEG from a video frame, overlay box, and blur faces if enabled."""
-    snapshot_dir = resolve_storage_dir(settings.SNAPSHOT_DIR)
-    out_path = snapshot_dir / f"event_{event_id}.jpg"
+    backend = storage_manager.get_backend(settings)
     frame = _read_video_frame(video_path, frame_index)
 
     blurred_applied = False
@@ -132,24 +131,25 @@ def save_event_snapshot_from_video(
     ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     if not ok:
         raise RuntimeError("Failed to encode snapshot JPEG.")
-    out_path.write_bytes(buf.tobytes())
-    return out_path, blurred_applied
+    uri = backend.write_bytes(
+        f"snapshots/event_{event_id}.jpg", buf.tobytes(), content_type="image/jpeg"
+    )
+    return uri, blurred_applied
 
 
 def save_person_face_crop_from_video(
-    video_path: Path,
+    video_path: Path | str,
     frame_index: int,
     event_id: UUID,
     settings: Settings,
     person_bbox_xyxy: tuple[float, float, float, float],
-) -> tuple[Path, dict]:
+) -> tuple[str, dict]:
     """Extract a clear portrait crop for an alerted person using SCRFD face detection.
 
     Detection-only: never computes biometric embeddings or stores identity vectors.
     Falls back honestly to the person's upper-head box if SCRFD finds no face or is unloaded.
     """
-    snapshot_dir = resolve_storage_dir(settings.SNAPSHOT_DIR)
-    out_path = snapshot_dir / f"event_{event_id}_face.jpg"
+    backend = storage_manager.get_backend(settings)
     frame = _read_video_frame(video_path, frame_index)
     img_h, img_w = frame.shape[:2]
 
@@ -218,59 +218,70 @@ def save_person_face_crop_from_video(
     ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not ok:
         raise RuntimeError("Failed to encode face crop JPEG.")
-    out_path.write_bytes(buf.tobytes())
-    return out_path, meta
+    uri = backend.write_bytes(
+        f"snapshots/event_{event_id}_face.jpg", buf.tobytes(), content_type="image/jpeg"
+    )
+    return uri, meta
 
 
 def extract_event_clip_from_video(
-    video_path: Path,
+    video_path: Path | str,
     event_start_sec: float,
     event_end_sec: float,
     event_id: UUID,
     settings: Settings,
-) -> tuple[Path, float]:
+) -> tuple[str, float]:
     """Slice pre-event and post-event MP4 clip around the incident window."""
-    clip_dir = resolve_storage_dir(settings.CLIP_DIR)
-    out_path = clip_dir / f"event_{event_id}_clip.mp4"
+    backend = storage_manager.get_backend(settings)
+    clip_key = f"clips/event_{event_id}_clip.mp4"
+    temp_out_path = backend.resolve_local_target(clip_key)
+    is_remote_backend = backend.backend_name != "local"
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        cap.release()
-        raise RuntimeError(f"Unable to open video {video_path} for clip extraction.")
+    with backend.local_file_path(str(video_path)) as local_video:
+        cap = cv2.VideoCapture(str(local_video))
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Unable to open video {video_path} for clip extraction.")
 
-    try:
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 5.0)
-        if fps <= 0:
-            fps = 5.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
-
-        clip_start_sec = max(0.0, event_start_sec - settings.PRE_EVENT_SECONDS)
-        clip_end_sec = event_end_sec + settings.POST_EVENT_SECONDS
-
-        start_idx = max(0, int(clip_start_sec * fps))
-        end_idx = min(max(total_frames - 1, 0), max(start_idx, int(clip_end_sec * fps)))
-
-        writer = _open_clip_writer(out_path, min(fps, 15.0), (width, height))
-        written = 0
         try:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_idx))
-            for _ in range(start_idx, end_idx + 1):
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    break
-                if frame.shape[1] != width or frame.shape[0] != height:
-                    frame = cv2.resize(frame, (width, height))
-                writer.write(frame)
-                written += 1
-        finally:
-            writer.release()
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 5.0)
+            if fps <= 0:
+                fps = 5.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
 
-        duration = round(written / min(fps, 15.0), 2)
-        return out_path, duration
-    finally:
-        cap.release()
+            clip_start_sec = max(0.0, event_start_sec - settings.PRE_EVENT_SECONDS)
+            clip_end_sec = event_end_sec + settings.POST_EVENT_SECONDS
+
+            start_idx = max(0, int(clip_start_sec * fps))
+            end_idx = min(max(total_frames - 1, 0), max(start_idx, int(clip_end_sec * fps)))
+
+            writer = _open_clip_writer(temp_out_path, min(fps, 15.0), (width, height))
+            written = 0
+            try:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_idx))
+                for _ in range(start_idx, end_idx + 1):
+                    ret, frame = cap.read()
+                    if not ret or frame is None:
+                        break
+                    if frame.shape[1] != width or frame.shape[0] != height:
+                        frame = cv2.resize(frame, (width, height))
+                    writer.write(frame)
+                    written += 1
+            finally:
+                writer.release()
+
+            duration = round(written / min(fps, 15.0), 2)
+            clip_uri = backend.write_file(
+                clip_key,
+                temp_out_path,
+                content_type="video/mp4",
+                remove_source=is_remote_backend,
+            )
+            return clip_uri, duration
+        finally:
+            cap.release()
 
 
 def compute_retention_deadline(settings: Settings) -> datetime:

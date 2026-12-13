@@ -160,11 +160,13 @@ async def get_latest_snapshot(
 @router.post("/{camera_id}/detect-snapshot", response_model=list[DetectionRecordResponse])
 async def detect_camera_snapshot(
     camera_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> list[DetectionRecordResponse]:
     """Run object detection on the camera's latest ingested frame and persist results."""
-    return await camera_service.detect_latest_camera_frame(db=db, camera_id=camera_id)
+    return await camera_service.detect_latest_camera_frame(
+        db=db, camera_id=camera_id, actor=actor
+    )
 
 
 @router.get("/{camera_id}/tracks/live", response_model=list[LiveTrackItem])
@@ -215,12 +217,14 @@ async def list_zones(
 async def create_zone(
     camera_id: UUID,
     payload: CameraZoneCreate,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> CameraZoneOut:
     """Create a configurable ROI zone (shelf, restricted_area, checkout, entrance)."""
     await camera_service.get_camera_or_404(db, camera_id)
-    zone = await activity_service.create_camera_zone(db, camera_id, payload)
+    zone = await activity_service.create_camera_zone(
+        db, camera_id, payload, actor=actor
+    )
     return CameraZoneOut.model_validate(zone)
 
 
@@ -228,12 +232,12 @@ async def create_zone(
 async def delete_zone(
     camera_id: UUID,
     zone_id: UUID,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Delete a configured camera zone."""
     await camera_service.get_camera_or_404(db, camera_id)
-    await activity_service.delete_camera_zone(db, camera_id, zone_id)
+    await activity_service.delete_camera_zone(db, camera_id, zone_id, actor=actor)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -241,7 +245,7 @@ async def delete_zone(
 async def stream_camera_mjpeg(
     camera_id: UUID,
     request: Request,
-    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer")),
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
     """Browser-compatible MJPEG stream fed from the bounded ingestion queue."""

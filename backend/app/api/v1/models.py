@@ -1,7 +1,6 @@
 """AI model registry, health, and detector loading endpoints (Phase 3)."""
 
 import asyncio
-from pathlib import Path
 import sys
 from uuid import UUID
 
@@ -23,6 +22,7 @@ from app.schemas.detection import (
 from app.services.activity_service import activity_manager, sync_activity_models_registry
 from app.services.detection_service import detection_manager, sync_detector_registry
 from app.services.face_service import face_detector_manager, sync_face_detector_registry
+from app.services.storage_service import storage_manager
 from app.services.tracking_service import create_tracker_instance, sync_tracker_registry
 from app.services.video_service import get_video_or_404
 
@@ -186,19 +186,30 @@ async def benchmark_detector_and_tracker(
         )
 
     req = payload or BenchmarkRequest()
-    video_path: Path | None = None
+    video_storage_uri: str | None = None
     if req.video_id is not None:
         vid = await get_video_or_404(db, req.video_id)
-        video_path = Path(vid.storage_path)
+        video_storage_uri = vid.storage_path
 
     tracker = create_tracker_instance()
-    report = await asyncio.to_thread(
-        run_pipeline_benchmark,
-        detection_manager.get_provider(),
-        tracker,
-        video_path,
-        req.max_frames,
-    )
+
+    def _run_benchmark() -> dict:
+        if video_storage_uri is not None:
+            with storage_manager.get_backend().local_file_path(video_storage_uri) as local_path:
+                return run_pipeline_benchmark(
+                    detection_manager.get_provider(),
+                    tracker,
+                    local_path,
+                    req.max_frames,
+                ).to_dict()
+        return run_pipeline_benchmark(
+            detection_manager.get_provider(),
+            tracker,
+            None,
+            req.max_frames,
+        ).to_dict()
+
+    report_dict = await asyncio.to_thread(_run_benchmark)
     await sync_detector_registry(db)
     await sync_tracker_registry(db)
     db.add(
@@ -206,8 +217,8 @@ async def benchmark_detector_and_tracker(
             **audit_actor_fields(actor),
             action="model.benchmark_executed",
             resource_type="model_registry",
-            details=report.to_dict(),
+            details=report_dict,
         )
     )
     await db.commit()
-    return report.to_dict()
+    return report_dict

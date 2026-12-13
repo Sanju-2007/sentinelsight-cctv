@@ -18,10 +18,17 @@ class FaceDetectorManager:
 
     def __init__(self) -> None:
         settings = get_settings()
+        allow_nc = settings.ALLOW_NON_COMMERCIAL_MODELS or (
+            settings.APP_ENV.lower() not in {"production", "prod", "staging"}
+        )
         self._provider: FaceDetectorProvider = RetinaFaceSCRFDDetector(
             model_id=settings.FACE_DETECTOR_MODEL_ID,
             model_path=settings.FACE_DETECTOR_MODEL_PATH,
             confidence_threshold=settings.FACE_DETECTOR_CONFIDENCE_THRESHOLD,
+            device=settings.COMPUTE_DEVICE,
+            model_revision=settings.FACE_DETECTOR_MODEL_REVISION,
+            expected_sha256=settings.FACE_DETECTOR_SHA256,
+            allow_non_commercial=allow_nc,
         )
 
     def set_provider(self, provider: FaceDetectorProvider) -> None:

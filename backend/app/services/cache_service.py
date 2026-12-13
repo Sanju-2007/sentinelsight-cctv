@@ -103,6 +103,15 @@ class TransientStateManager:
                 logger.warning("Failed to read state key '%s' from Redis: %s", key, exc)
         return self._memory.get_json(key)
 
+    def delete(self, key: str) -> None:
+        self._memory.delete(key)
+        rc = self._get_redis()
+        if rc is not None:
+            try:
+                rc.delete(key)
+            except Exception as exc:
+                logger.warning("Failed to delete state key '%s' from Redis: %s", key, exc)
+
     def backend_summary(self) -> str:
         if self._get_redis() is not None:
             return "redis"

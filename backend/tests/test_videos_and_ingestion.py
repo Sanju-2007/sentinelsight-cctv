@@ -216,3 +216,81 @@ async def test_unreachable_rtsp_triggers_reconnecting_without_leaking_secrets(
         await client.post(f"/api/v1/cameras/{cam_id}/ingestion/stop")
     finally:
         ingestion_manager.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_delete_video_cleans_orphan_evidence_and_live_registry(
+    client: AsyncClient, db_session, tmp_path: Path
+) -> None:
+    """Deleting a video must also remove cascaded evidence files and clear live_video_registry."""
+    from uuid import UUID, uuid4
+    from app.models import Event, EvidenceAsset
+    from app.services.video_tracking_stream import (
+        VideoLiveTrackingStatus,
+        live_video_registry,
+    )
+
+    sample_mp4 = _create_synthetic_mp4(tmp_path / "cleanup_test.mp4", frames=6, fps=5.0)
+    with sample_mp4.open("rb") as f:
+        up = await client.post(
+            "/api/v1/videos/upload",
+            files={"file": ("cleanup_test.mp4", f, "video/mp4")},
+        )
+    assert up.status_code == 201
+    vid_id = UUID(up.json()["id"])
+
+    snap_file = tmp_path / "ev_snap.jpg"
+    snap_file.write_bytes(b"snap")
+    face_file = tmp_path / "ev_face.jpg"
+    face_file.write_bytes(b"face")
+    clip_file = tmp_path / "ev_clip.mp4"
+    clip_file.write_bytes(b"clip")
+
+    ev = Event(
+        incident_code=f"INC-CLEAN-{uuid4().hex[:6]}",
+        event_category="possible_item_concealment",
+        video_id=vid_id,
+        state="candidate",
+        review_status="pending_review",
+    )
+    db_session.add(ev)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="snapshot",
+                storage_uri=str(snap_file),
+                mime_type="image/jpeg",
+                face_blurred=True,
+            ),
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="person_face",
+                storage_uri=str(face_file),
+                mime_type="image/jpeg",
+                face_blurred=False,
+            ),
+            EvidenceAsset(
+                event_id=ev.id,
+                asset_type="full_clip",
+                storage_uri=str(clip_file),
+                mime_type="video/mp4",
+                face_blurred=False,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    live_video_registry.update(
+        vid_id,
+        VideoLiveTrackingStatus(video_id=str(vid_id), frames_processed=10, is_playing=False),
+    )
+    assert live_video_registry.get(vid_id).frames_processed == 10
+
+    del_resp = await client.delete(f"/api/v1/videos/{vid_id}")
+    assert del_resp.status_code == 204
+    assert not snap_file.exists()
+    assert not face_file.exists()
+    assert not clip_file.exists()
+    assert live_video_registry.get(vid_id).frames_processed == 0

@@ -31,6 +31,14 @@ class UserCreateRequest(BaseModel):
     role_name: Literal["admin", "reviewer", "operator", "viewer"] = "reviewer"
 
 
+class UserUpdateRequest(BaseModel):
+    """Admin-only update payload for user status, role, or password reset."""
+
+    is_active: bool | None = None
+    role_name: Literal["admin", "reviewer", "operator", "viewer"] | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
 class UserOut(BaseModel):
     """Public user profile (never exposes password hashes)."""
 
