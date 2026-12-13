@@ -11,6 +11,7 @@ import type {
   CameraZoneRecord,
   DetectionRecord,
   DetectorHealthResponse,
+  FaceDetectorHealthResponse,
   HealthResponse,
   IncidentDetail,
   IncidentSummary,
@@ -197,6 +198,11 @@ export const apiClient = {
   getActionHealth: () => requestJson<ActionModelHealthResponse>("/models/action/health"),
   loadActionWeights: () =>
     requestJson<ActionModelHealthResponse>("/models/action/load", {
+      method: "POST",
+    }),
+  getFaceHealth: () => requestJson<FaceDetectorHealthResponse>("/models/face/health"),
+  loadFaceWeights: () =>
+    requestJson<FaceDetectorHealthResponse>("/models/face/load", {
       method: "POST",
     }),
   listZones: (cameraId: string) =>

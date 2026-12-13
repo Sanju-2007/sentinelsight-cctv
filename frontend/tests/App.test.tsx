@@ -131,6 +131,7 @@ const mockIncidentSummary = {
   ended_at: "2026-12-10T06:00:04Z",
   thumbnail_url: "/api/v1/evidence/snap-1/file",
   clip_url: "/api/v1/evidence/clip-1/file",
+  face_url: "/api/v1/evidence/face-1/file",
   created_at: "2026-12-10T06:00:05Z",
 };
 
@@ -210,6 +211,21 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
               avg_latency_ms: null,
               detail: "Weights not loaded yet.",
               supported_actions: ["WALKING", "FALLING"],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/models/face/health")) {
+          return new Response(
+            JSON.stringify({
+              name: "InsightFace SCRFD-10GF (RetinaFace)",
+              provider: "onnxruntime",
+              version: "insightface-scrfd-det_10g",
+              license_name: "MIT Code / Non-Commercial Research Weights (insightface)",
+              device: "cpu",
+              status: "ready",
+              avg_latency_ms: 9.2,
+              detail: "Loaded det_10g.onnx (detection-only, no recognition embeddings).",
             }),
             { status: 200 }
           );
@@ -323,7 +339,13 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
               state: "cancelled",
               rule_version: 1,
               model_version: "PekingU/rtdetr_v2_r18vd",
-              confidence_breakdown: { person_detector_avg: 0.91, experimental: true },
+              confidence_breakdown: {
+                person_detector_avg: 0.91,
+                experimental: true,
+                face_crop_method: "scrfd_face_detector",
+                face_detector_version: "insightface-scrfd-det_10g",
+                face_confidence: 0.94,
+              },
               observations: [],
               evidence_assets: [],
               reviews: [
@@ -346,7 +368,13 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
               review_status: currentIncidentStatus,
               rule_version: 1,
               model_version: "PekingU/rtdetr_v2_r18vd",
-              confidence_breakdown: { person_detector_avg: 0.91, experimental: true },
+              confidence_breakdown: {
+                person_detector_avg: 0.91,
+                experimental: true,
+                face_crop_method: "scrfd_face_detector",
+                face_detector_version: "insightface-scrfd-det_10g",
+                face_confidence: 0.94,
+              },
               observations: [
                 {
                   id: "obs-1",
@@ -605,6 +633,19 @@ describe("SentinelSight Phase 1 & 2 Dashboard", () => {
     ).toBeInTheDocument();
     expect(
       await screen.findByText(/Verification: checkout_verification_unavailable/i)
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByText(/Detected Person Face Capture/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByAltText(/Detected person face crop for INC-20261212-AB12CD/i)
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Reveal Face Capture/i })
+    );
+    expect(
+      screen.getByAltText(/Detected person face crop for INC-20261212-AB12CD/i)
     ).toBeInTheDocument();
 
     const notesBox = screen.getByLabelText("Reviewer Notes");

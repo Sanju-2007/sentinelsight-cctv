@@ -21,6 +21,19 @@ class DetectorHealthResponse(BaseModel):
     supported_classes: list[str]
 
 
+class FaceDetectorHealthResponse(BaseModel):
+    """Live health report for the detection-only face cropper (no recognition)."""
+
+    name: str
+    provider: str
+    version: str
+    license_name: str
+    device: str
+    status: Literal["ready", "not_loaded", "unavailable"]
+    avg_latency_ms: float | None = None
+    detail: str
+
+
 class ModelRegistryItem(BaseModel):
     """Persisted model metadata in model_registry."""
 

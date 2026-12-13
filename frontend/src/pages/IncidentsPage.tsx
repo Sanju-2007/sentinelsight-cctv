@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { CheckCircle2, Eye, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, Eye, EyeOff, ShieldAlert, UserSquare2, XCircle } from "lucide-react";
 import { StatusPill } from "../components/StatusPill";
 import { apiClient } from "../services/apiClient";
 import type {
@@ -33,6 +33,7 @@ export function IncidentsPage({
   const [reviewNotes, setReviewNotes] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [revealedFaces, setRevealedFaces] = useState<Record<string, boolean>>({});
 
   const filteredIncidents = useMemo(
     () =>
@@ -257,6 +258,7 @@ export function IncidentsPage({
                             {inc.camera_code ?? "Uploaded Video"} •{" "}
                             {inc.local_track_label ?? "Scene"} •{" "}
                             {new Date(inc.started_at).toLocaleString()}
+                            {inc.face_url ? " • Face Crop" : ""}
                           </p>
                         </div>
                       </div>
@@ -328,6 +330,75 @@ export function IncidentsPage({
                   )}
                 </div>
               </div>
+
+              {/* Authorized Person Face Crop (Detection Only, Audit Logged) */}
+              {detail.face_url && (
+                <div className="rounded-xl border border-[#1D4ED8] bg-[#F4F8FF] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <UserSquare2 className="h-4 w-4 text-[#1D4ED8]" aria-hidden="true" />
+                      <div>
+                        <p className="text-xs font-bold text-[#0A0A0A]">
+                          Detected Person Face Capture
+                        </p>
+                        <p className="text-[11px] text-[#1E3A8A]">
+                          {detail.confidence_breakdown?.face_crop_method === "scrfd_face_detector"
+                            ? `SCRFD/RetinaFace detection (conf ${String(detail.confidence_breakdown.face_confidence ?? "n/a")}) — detection only, no biometric matching`
+                            : "Upper-body head crop fallback (SCRFD face detector fallback) — audit-logged review access"}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRevealedFaces((prev) => ({
+                          ...prev,
+                          [detail.id]: !prev[detail.id],
+                        }))
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1D4ED8] hover:bg-[#EFF6FF]"
+                    >
+                      {revealedFaces[detail.id] ? (
+                        <>
+                          <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Hide Face</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Reveal Face Capture</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {revealedFaces[detail.id] ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-4">
+                      <img
+                        src={detail.face_url}
+                        alt={`Detected person face crop for ${detail.incident_code}`}
+                        className="h-36 w-36 rounded-lg border border-[#0A0A0A] bg-[#0A0A0A] object-cover"
+                      />
+                      <div className="text-xs text-[#1E3A8A] space-y-1">
+                        <p className="font-bold text-[#0A0A0A]">
+                          Track: {detail.local_track_label ?? "Unknown"}
+                        </p>
+                        <p>
+                          Extractor:{" "}
+                          <span className="font-mono">
+                            {String(detail.confidence_breakdown?.face_detector_version ?? "n/a")}
+                          </span>
+                        </p>
+                        <p>Access is restricted to authorized reviewers and recorded in audit logs.</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-xs text-[#1E3A8A]">
+                      Hidden for privacy until an authorized reviewer clicks &ldquo;Reveal Face Capture&rdquo;.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Evidence Summary & Uncertainty */}
               <div className="rounded-xl border border-[#DBEAFE] bg-[#F4F8FF] p-4 space-y-2 text-xs">

@@ -193,11 +193,17 @@ async def test_incident_generation_dedup_evidence_review_and_purge(
         assert detail_resp.status_code == 200
         detail = detail_resp.json()
         assert detail["verification_status"] == "checkout_verification_unavailable"
-        assert len(detail["evidence_assets"]) == 2
+        assert len(detail["evidence_assets"]) == 3
+        assert detail["face_url"] is not None
         assert len(detail["observations"]) >= 1
 
         snap_asset = next(a for a in detail["evidence_assets"] if a["asset_type"] == "snapshot")
         clip_asset = next(a for a in detail["evidence_assets"] if a["asset_type"] == "full_clip")
+        face_asset = next(a for a in detail["evidence_assets"] if a["asset_type"] == "person_face")
+
+        face_file = await client.get(face_asset["file_url"])
+        assert face_file.status_code == 200
+        assert face_file.headers["content-type"] == "image/jpeg"
 
         snap_file = await client.get(snap_asset["file_url"])
         assert snap_file.status_code == 200
@@ -628,4 +634,114 @@ async def test_review_rule_safety_unclear_prompts_reapproval_and_target_class(
         )
         is obj_rule
     )
+
+
+@pytest.mark.asyncio
+async def test_scrfd_face_detector_capture_and_privacy_controls(
+    client: AsyncClient, db_session: AsyncSession, tmp_path: Path
+) -> None:
+    """Verify SCRFD anchor decoding, face crop capture on alerts, health endpoint, and cleanup."""
+    from app.providers.face_detectors import (
+        FaceDetectionBox,
+        FaceDetectorHealth,
+        RetinaFaceSCRFDDetector,
+    )
+    from app.services.face_service import face_detector_manager
+
+    # 1. Verify multi-stride SCRFD tensor decoding + landmarks + NMS
+    scrfd = RetinaFaceSCRFDDetector()
+    out_tensors = []
+    # 3 strides (8, 16, 32) -> sizes 12800, 3200, 800
+    for count in (12800, 3200, 800):
+        out_tensors.append(np.zeros((count, 1), dtype=np.float32))
+    for count in (12800, 3200, 800):
+        out_tensors.append(np.zeros((count, 4), dtype=np.float32))
+    for count in (12800, 3200, 800):
+        out_tensors.append(np.zeros((count, 10), dtype=np.float32))
+    # Place a single confident detection on stride 8, anchor row 0 (center 0,0 -> expanded box)
+    out_tensors[0][100, 0] = 0.92
+    out_tensors[3][100] = np.array([1.0, 1.0, 5.0, 5.0], dtype=np.float32)
+    decoded = scrfd.decode_outputs(
+        out_tensors, det_scale=1.0, frame_w=640, frame_h=640, threshold=0.5
+    )
+    assert len(decoded) == 1
+    assert decoded[0].confidence == 0.92
+    assert len(decoded[0].landmarks_5pt) == 5
+
+    # 2. Verify /api/v1/models/face/health & SCRFD person_face capture during detect-incidents
+    face_health_resp = await client.get("/api/v1/models/face/health")
+    assert face_health_resp.status_code == 200
+    assert "RetinaFace" in face_health_resp.json()["name"]
+
+    class FixtureSCRFDProvider:
+        name = "Fixture SCRFD-10GF"
+        provider = "onnxruntime"
+        version = "fixture-scrfd-v1"
+        license_name = "MIT"
+
+        def load(self) -> FaceDetectorHealth:
+            return self.health()
+
+        def is_ready(self) -> bool:
+            return True
+
+        def health(self) -> FaceDetectorHealth:
+            return FaceDetectorHealth(
+                name=self.name,
+                provider=self.provider,
+                version=self.version,
+                license_name=self.license_name,
+                device="cpu",
+                status="ready",
+                avg_latency_ms=8.0,
+                detail="Deterministic SCRFD fixture.",
+            )
+
+        def detect(self, frame_bgr, confidence_threshold=None) -> list[FaceDetectionBox]:
+            h, w = frame_bgr.shape[:2]
+            return [
+                FaceDetectionBox(
+                    confidence=0.94,
+                    bbox_xyxy=(w * 0.25, h * 0.1, w * 0.75, h * 0.45),
+                    landmarks_5pt=((w * 0.4, h * 0.25),) * 5,
+                    model_version=self.version,
+                )
+            ]
+
+    orig_det = detection_manager.get_provider()
+    orig_face = face_detector_manager.get_provider()
+    detection_manager.set_provider(PocketConcealmentDetector())
+    face_detector_manager.set_provider(FixtureSCRFDProvider())
+
+    try:
+        mp4 = _create_sample_mp4(tmp_path / "face_capture.mp4", frames=6)
+        with mp4.open("rb") as f:
+            up = await client.post(
+                "/api/v1/videos/upload",
+                files={"file": ("face_capture.mp4", f, "video/mp4")},
+            )
+        vid_id = up.json()["id"]
+
+        run = await client.post(
+            f"/api/v1/videos/{vid_id}/detect-incidents", json={"sample_count": 4}
+        )
+        assert run.status_code == 200
+        assert run.json()["incidents_created"] >= 1
+        inc = run.json()["incidents"][0]
+        assert inc["face_url"] is not None
+
+        detail = (await client.get(f"/api/v1/incidents/{inc['id']}")).json()
+        assert detail["confidence_breakdown"]["face_crop_method"] == "scrfd_face_detector"
+        assert detail["confidence_breakdown"]["face_confidence"] == 0.94
+
+        face_bytes = await client.get(detail["face_url"])
+        assert face_bytes.status_code == 200
+        assert face_bytes.headers["content-type"] == "image/jpeg"
+
+        for a in (await db_session.execute(select(EvidenceAsset))).scalars().all():
+            Path(a.storage_uri).unlink(missing_ok=True)
+        await client.delete(f"/api/v1/videos/{vid_id}")
+    finally:
+        detection_manager.set_provider(orig_det)
+        face_detector_manager.set_provider(orig_face)
 

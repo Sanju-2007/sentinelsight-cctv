@@ -27,6 +27,7 @@ from app.models import (
 from app.services.activity_service import activity_manager
 from app.services.cache_service import state_store
 from app.services.detection_service import detection_manager
+from app.services.face_service import face_detector_manager
 from app.services.ingestion_service import ingestion_manager
 from app.services.storage_service import storage_manager
 from app.schemas.system import (
@@ -252,6 +253,14 @@ async def get_system_status(
 
     pose_h = activity_manager.pose_health()
     action_h = activity_manager.action_health()
+    face_h = face_detector_manager.health()
+    face_status: Literal["healthy", "degraded", "unavailable", "not_configured"] = (
+        "healthy"
+        if face_h.status == "ready"
+        else "not_configured"
+        if face_h.status == "not_loaded"
+        else "unavailable"
+    )
     pose_status: Literal["healthy", "degraded", "unavailable", "not_configured"] = (
         "healthy"
         if pose_h.status == "ready"
@@ -288,6 +297,11 @@ async def get_system_status(
             name="pose_estimator",
             status=pose_status,
             detail=f"{pose_h.name}: {pose_h.detail}",
+        ),
+        ComponentHealth(
+            name="face_detector",
+            status=face_status,
+            detail=f"{face_h.name} (detection-only, no recognition): {face_h.detail}",
         ),
         ComponentHealth(
             name="action_recognition",

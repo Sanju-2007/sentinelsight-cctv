@@ -12,6 +12,7 @@ from app.core.config import DEFAULT_DEV_SECRET_KEY, get_settings
 from app.database.session import async_session_factory, engine
 from app.services.activity_service import sync_activity_models_registry
 from app.services.detection_service import detection_manager, sync_detector_registry
+from app.services.face_service import face_detector_manager, sync_face_detector_registry
 from app.services.ingestion_service import ingestion_manager
 from app.services.system_service import (
     ensure_default_roles,
@@ -36,6 +37,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.ensure_storage_dirs()
     if settings.DETECTOR_AUTO_LOAD:
         detection_manager.load()
+    if settings.FACE_DETECTOR_AUTO_LOAD:
+        face_detector_manager.load()
     try:
         async with async_session_factory() as session:
             await ensure_default_roles(session)
@@ -43,6 +46,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await sync_detector_registry(session)
             await sync_tracker_registry(session)
             await sync_activity_models_registry(session)
+            await sync_face_detector_registry(session)
     except Exception as exc:
         sec_log.warning("Startup database sync skipped (DB unavailable): %s", exc)
     yield

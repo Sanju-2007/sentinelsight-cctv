@@ -38,6 +38,7 @@ async def _hydrate_summary(db: AsyncSession, ev: Event) -> IncidentSummaryOut:
     assets = list(assets_res.scalars().all())
     thumb_id = next((a.id for a in assets if a.asset_type == "snapshot"), None)
     clip_id = next((a.id for a in assets if a.asset_type in ("full_clip", "pre_clip")), None)
+    face_id = next((a.id for a in assets if a.asset_type == "person_face"), None)
 
     return IncidentSummaryOut(
         id=ev.id,
@@ -62,6 +63,7 @@ async def _hydrate_summary(db: AsyncSession, ev: Event) -> IncidentSummaryOut:
         created_at=ev.created_at,
         thumbnail_url=f"/api/v1/evidence/{thumb_id}" if thumb_id else None,
         clip_url=f"/api/v1/evidence/{clip_id}" if clip_id else None,
+        face_url=f"/api/v1/evidence/{face_id}" if face_id else None,
     )
 
 

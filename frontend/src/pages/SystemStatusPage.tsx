@@ -5,16 +5,19 @@ import type {
   ActionModelHealthResponse,
   BenchmarkReport,
   DetectorHealthResponse,
+  FaceDetectorHealthResponse,
   SystemSettings,
 } from "../types/api";
 
 interface SystemStatusPageProps {
   detectorHealth: DetectorHealthResponse | null;
   actionHealth: ActionModelHealthResponse | null;
+  faceHealth: FaceDetectorHealthResponse | null;
   systemSettings: SystemSettings | null;
   error: string | null;
   onLoadDetector: () => Promise<DetectorHealthResponse>;
   onLoadAction: () => Promise<ActionModelHealthResponse>;
+  onLoadFace: () => Promise<FaceDetectorHealthResponse>;
   onUpdateSettings: (
     payload: Partial<
       Pick<
@@ -34,16 +37,19 @@ interface SystemStatusPageProps {
 export function SystemStatusPage({
   detectorHealth,
   actionHealth,
+  faceHealth,
   systemSettings,
   error,
   onLoadDetector,
   onLoadAction,
+  onLoadFace,
   onUpdateSettings,
   onRunBenchmark,
   onPurgeRetention,
 }: SystemStatusPageProps) {
   const [loadingWeights, setLoadingWeights] = useState(false);
   const [loadingAction, setLoadingAction] = useState(false);
+  const [loadingFace, setLoadingFace] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkReport | null>(
@@ -109,6 +115,20 @@ export function SystemStatusPage({
       );
     } finally {
       setLoadingAction(false);
+    }
+  };
+
+  const handleLoadFace = async () => {
+    setLoadingFace(true);
+    setLoadError(null);
+    try {
+      await onLoadFace();
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to initialize face detector"
+      );
+    } finally {
+      setLoadingFace(false);
     }
   };
 
@@ -370,6 +390,33 @@ export function SystemStatusPage({
                 </button>
               ) : (
                 <StatusPill status={actionHealth.status} />
+              )}
+            </div>
+          )}
+
+          {faceHealth && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DBEAFE] pt-3 text-xs">
+              <div>
+                <span className="font-bold text-[#0A0A0A]">
+                  Alert Face Capture (InsightFace SCRFD Detection Only)
+                </span>
+                <span className="ml-2 text-[#1E3A8A]">
+                  {faceHealth.status === "ready"
+                    ? `Active (${faceHealth.version}) — captures face crop on alerts without recognition matching.`
+                    : "Not loaded yet (alerts fall back to upper-head person crop until enabled)."}
+                </span>
+              </div>
+              {faceHealth.status !== "ready" ? (
+                <button
+                  type="button"
+                  disabled={loadingFace}
+                  onClick={handleLoadFace}
+                  className="rounded-lg border border-[#1D4ED8] bg-white px-3 py-1.5 font-semibold text-[#1D4ED8] hover:bg-[#EFF6FF] disabled:opacity-50"
+                >
+                  {loadingFace ? "Loading..." : "Enable Face Capture"}
+                </button>
+              ) : (
+                <StatusPill status={faceHealth.status} />
               )}
             </div>
           )}

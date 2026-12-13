@@ -248,6 +248,17 @@ export interface ActionModelHealthResponse {
   supported_actions: string[];
 }
 
+export interface FaceDetectorHealthResponse {
+  name: string;
+  provider: string;
+  version: string;
+  license_name: string;
+  device: string;
+  status: "ready" | "not_loaded" | "unavailable";
+  avg_latency_ms: number | null;
+  detail: string;
+}
+
 export interface ObservableActivityItem {
   activity_label: string;
   track_label: string | null;
@@ -324,6 +335,7 @@ export interface IncidentSummary {
   created_at: string;
   thumbnail_url: string | null;
   clip_url: string | null;
+  face_url: string | null;
 }
 
 export interface IncidentDetail extends IncidentSummary {

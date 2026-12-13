@@ -72,6 +72,7 @@ class IncidentSummaryOut(BaseModel):
     created_at: datetime
     thumbnail_url: str | None = None
     clip_url: str | None = None
+    face_url: str | None = None
 
 
 class IncidentDetailOut(IncidentSummaryOut):

@@ -15,9 +15,14 @@ from app.core.config import REPO_ROOT
 from app.database.session import get_db
 from app.models import AuditLog, ModelRegistry
 from app.schemas.activity import ActionModelHealthResponse, PoseHealthResponse
-from app.schemas.detection import DetectorHealthResponse, ModelRegistryItem
+from app.schemas.detection import (
+    DetectorHealthResponse,
+    FaceDetectorHealthResponse,
+    ModelRegistryItem,
+)
 from app.services.activity_service import activity_manager, sync_activity_models_registry
 from app.services.detection_service import detection_manager, sync_detector_registry
+from app.services.face_service import face_detector_manager, sync_face_detector_registry
 from app.services.tracking_service import create_tracker_instance, sync_tracker_registry
 from app.services.video_service import get_video_or_404
 
@@ -45,6 +50,7 @@ async def list_registered_models(
     await sync_detector_registry(db)
     await sync_tracker_registry(db)
     await sync_activity_models_registry(db)
+    await sync_face_detector_registry(db)
     res = await db.execute(select(ModelRegistry).order_by(ModelRegistry.task_type.asc()))
     return [ModelRegistryItem.model_validate(m) for m in res.scalars().all()]
 
@@ -131,6 +137,36 @@ async def load_action_weights(
     )
     await db.commit()
     return ActionModelHealthResponse(**h.__dict__)
+
+
+@router.get("/face/health", response_model=FaceDetectorHealthResponse)
+async def get_face_detector_health(
+    _actor: AuthenticatedActor = Depends(require_roles("admin", "operator", "reviewer", "viewer")),
+) -> FaceDetectorHealthResponse:
+    """Return status and license of the detection-only SCRFD face detector."""
+    h = face_detector_manager.health()
+    return FaceDetectorHealthResponse(**h.__dict__)
+
+
+@router.post("/face/load", response_model=FaceDetectorHealthResponse)
+async def load_face_detector_weights(
+    actor: AuthenticatedActor = Depends(require_roles("admin", "operator")),
+    db: AsyncSession = Depends(get_db),
+) -> FaceDetectorHealthResponse:
+    """Load SCRFD/RetinaFace ONNX face detector (detection-only, no recognition)."""
+    h = await asyncio.to_thread(face_detector_manager.load)
+    await sync_face_detector_registry(db)
+    db.add(
+        AuditLog(
+            **audit_actor_fields(actor),
+            action="model.face_detector_loaded",
+            resource_type="model_registry",
+            resource_id=h.version,
+            details={"status": h.status, "device": h.device, "detail": h.detail},
+        )
+    )
+    await db.commit()
+    return FaceDetectorHealthResponse(**h.__dict__)
 
 
 @router.post("/benchmark")

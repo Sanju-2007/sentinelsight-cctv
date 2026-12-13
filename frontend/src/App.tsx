@@ -15,6 +15,7 @@ import type {
   CameraCreateInput,
   CameraRecord,
   DetectorHealthResponse,
+  FaceDetectorHealthResponse,
   HealthResponse,
   IncidentSummary,
   MonitoringRule,
@@ -49,6 +50,8 @@ export function App() {
     useState<DetectorHealthResponse | null>(null);
   const [actionHealth, setActionHealth] =
     useState<ActionModelHealthResponse | null>(null);
+  const [faceHealth, setFaceHealth] =
+    useState<FaceDetectorHealthResponse | null>(null);
   const [systemSettings, setSystemSettings] = useState<SystemSettings | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
@@ -70,6 +73,7 @@ export function App() {
       rulesRes,
       detectorRes,
       actionRes,
+      faceRes,
       settingsRes,
       authRes,
     ] = await Promise.all([
@@ -82,6 +86,7 @@ export function App() {
       apiClient.listRules(),
       apiClient.getDetectorHealth(),
       apiClient.getActionHealth(),
+      apiClient.getFaceHealth(),
       apiClient.getSystemSettings(),
       apiClient.getAuthStatus(),
     ]);
@@ -95,6 +100,7 @@ export function App() {
       rulesRes,
       detectorRes,
       actionRes,
+      faceRes,
       settingsRes,
       authRes,
     };
@@ -114,6 +120,7 @@ export function App() {
       setRules(payload.rulesRes);
       setDetectorHealth(payload.detectorRes);
       setActionHealth(payload.actionRes);
+      setFaceHealth(payload.faceRes);
       setSystemSettings(payload.settingsRes);
       setAuthStatus(payload.authRes);
     } catch (err) {
@@ -158,6 +165,7 @@ export function App() {
         setRules(payload.rulesRes);
         setDetectorHealth(payload.detectorRes);
         setActionHealth(payload.actionRes);
+        setFaceHealth(payload.faceRes);
         setSystemSettings(payload.settingsRes);
         setAuthStatus(payload.authRes);
       })
@@ -285,6 +293,12 @@ export function App() {
     return res;
   };
 
+  const handleLoadFace = async () => {
+    const res = await apiClient.loadFaceWeights();
+    await loadData();
+    return res;
+  };
+
   const handleMarkNotificationRead = async (id: string) => {
     await apiClient.markNotificationRead(id);
     await loadData();
@@ -396,10 +410,12 @@ export function App() {
         <SystemStatusPage
           detectorHealth={detectorHealth}
           actionHealth={actionHealth}
+          faceHealth={faceHealth}
           systemSettings={systemSettings}
           error={error}
           onLoadDetector={handleLoadDetector}
           onLoadAction={handleLoadAction}
+          onLoadFace={handleLoadFace}
           onUpdateSettings={handleUpdateSettings}
           onRunBenchmark={() => apiClient.runModelBenchmark(undefined, 6)}
           onPurgeRetention={async () => {

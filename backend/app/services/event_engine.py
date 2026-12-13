@@ -29,6 +29,7 @@ from app.services.evidence_service import (
     compute_retention_deadline,
     extract_event_clip_from_video,
     save_event_snapshot_from_video,
+    save_person_face_crop_from_video,
 )
 from app.services.notification_service import create_and_broadcast_notification
 from app.services.tracking_service import create_tracker_instance
@@ -587,6 +588,27 @@ async def evaluate_frame_batches_for_incidents(
                 retention_until=retention_until,
             )
         )
+
+        if snap_bbox is not None:
+            face_path, face_meta = await asyncio.to_thread(
+                save_person_face_crop_from_video,
+                Path(video.storage_path),
+                snap_frame_idx,
+                ev.id,
+                settings,
+                snap_bbox,
+            )
+            ev.confidence_breakdown = {**ev.confidence_breakdown, **face_meta}
+            db.add(
+                EvidenceAsset(
+                    event_id=ev.id,
+                    asset_type="person_face",
+                    storage_uri=str(face_path),
+                    mime_type="image/jpeg",
+                    face_blurred=False,
+                    retention_until=retention_until,
+                )
+            )
 
         if matched_rule is None or matched_rule.notification_enabled:
             notif_title = (

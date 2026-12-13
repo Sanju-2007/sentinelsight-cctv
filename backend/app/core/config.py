@@ -89,6 +89,11 @@ class Settings(BaseSettings):
     DETECTOR_CUSTOM_CLASSES_PATH: str = ""
     DETECTOR_AUTO_LOAD: bool = False
 
+    FACE_DETECTOR_MODEL_ID: str = "KlingTeam/LivePortrait"
+    FACE_DETECTOR_MODEL_PATH: str = ""
+    FACE_DETECTOR_CONFIDENCE_THRESHOLD: float = 0.45
+    FACE_DETECTOR_AUTO_LOAD: bool = False
+
     TRACKER_PROVIDER: str = "bytetrack"
     TRACKER_HIGH_THRESH: float = 0.50
     TRACKER_LOW_THRESH: float = 0.15
