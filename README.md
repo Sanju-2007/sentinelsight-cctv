@@ -131,66 +131,72 @@ Open `http://127.0.0.1:5173` (or `http://localhost:5173`) in your browser.
 - On first launch with an empty user table, click **Sign In** and create the initial **Administrator** account.
 - Additional `operator`, `reviewer`, or `viewer` accounts can be provisioned by an admin via `POST /api/v1/auth/users` (or managed via `PATCH /api/v1/auth/users/{user_id}`).
 
-### 2. Initialize AI Models & Configure Thresholds (**Settings**)
+### 2. Initialize AI Models & Configure Settings (**Settings**)
 1. Navigate to **Settings**.
 2. Click **Enable Detection** to load the RT-DETRv2 object detector (unless `DETECTOR_AUTO_LOAD=true` in `.env`).
-3. Optionally click **Enable Face Capture** to load SCRFD detection-only portrait cropping on alerts, or **Enable** for the optional VideoMAE action classifier.
+3. Optionally click **Enable Face Capture** to load **InsightFace SCRFD** so every raised alert captures the detected face of the person associated with the alert, or **Enable** for the optional VideoMAE action classifier.
 4. Adjust **Detection Sensitivity**, **Playback Tracking FPS**, **Alert Cooldown**, **Keep Clips For (days)**, and **Blur Faces** thumbnails, then click **Save**.
-5. Use **Run Speed Check** to benchmark detector/tracker FPS, **Clean Up Expired Clips** to enforce retention deadlines, and **Security Audit Trail** to inspect recent evidence access and admin activity.
+5. Run **Run Speed Check** to benchmark detector/tracker FPS on your hardware if desired.
 
-### 3. Configure & Run Live CCTV Streams (RTSP / IP Cameras)
+### 3. Define & Approve Monitoring Rules (**Smart Rules**)
+Set your monitoring rules right after initial settings are ready:
 
-Use this workflow to monitor live IP cameras continuously via RTSP/HTTP feeds:
-
-1. **Register a Live Camera (**Cameras**)**
-   - Click **Register Camera** and fill in:
-     - **Camera Code** (e.g. `CAM-AISLE-01`), **Camera Name**, **Physical Location**, and **Target Inference FPS** (`1`–`30`).
-     - **Source Type**: Select **Authorized RTSP Stream** (`rtsp`)—or select **Local Staging File** (`file`) for a staged video file residing inside `STORAGE_ROOT` (arbitrary OS paths and metadata IPs are blocked for security).
-     - **Stream URL**: Enter your RTSP/HTTP stream URI (e.g. `rtsp://operator:password@192.168.1.50:554/stream1`). Embedded credentials are automatically encrypted at rest (`SECRET_KEY`) and redacted in API responses and logs.
-   - Click **Save Camera**.
-2. **Verify Stream Reachability & Configure ROI Zones**
-   - In **Cameras**, click **Test** on the camera row to probe the RTSP stream via OpenCV and confirm resolution, FPS, and status (`connected`).
-   - Click **Zones** on the camera row to define normalized polygon regions (`restricted_area`, `shelf`, `checkout`, `entrance`) used by spatial rules such as restricted-area entry and zone dwell.
-3. **Start Live Ingestion & Watch Real-Time Tracking (**Watch & Track** -> **Live Cameras**)**
-   - Switch to the **Live Cameras** tab inside **Watch & Track**.
-   - Choose **Single** or **Grid** layout, select your camera, and click **Test** (optional quick probe) or **Start Live Feed**.
-   - Starting the feed launches a bounded-queue ingestion worker (`FRAME_QUEUE_MAX_SIZE`, automatic exponential-backoff reconnection up to `RTSP_RECONNECT_MAX_DELAY_SEC`) with live object detection and ByteTrack person tracking enabled, streaming browser-compatible MJPEG video (`/api/v1/cameras/{camera_id}/stream`).
-   - Click **Stop** when you want to halt live ingestion for that camera.
-
----
-
-### 4. Offline Video Upload, Replay & Incident Analysis
-
-Use this workflow to analyze recorded `.mp4`, `.mov`, `.avi`, `.mkv`, or `.webm` surveillance footage without needing a live RTSP camera:
-
-1. *(Optional)* **Link a Logical Camera Location & Zones**
-   - In **Cameras**, click **Register Camera** with **Source Type** = **Recorded MP4 Upload** (`upload`, leave **Stream URL** empty) and define polygon ROI zones if you want spatial rules evaluated against your recorded footage.
-2. **Upload Recorded Footage (**Watch & Track** -> **Uploaded Videos**)**
-   - Open **Watch & Track** and ensure **Uploaded Videos** is selected.
-   - Choose your video file under **Upload a CCTV Video (MP4, MOV, AVI)**, optionally assign a **Camera Location (Optional)**, and click **Upload & Track Live**.
-3. **Inspect Live Annotated Tracking or Standard Replay**
-   - **Live Tracking Mode**: Plays frames through the live detector + ByteTrack pipeline (`Play Live Tracking`, `Stop`, `Restart`), displaying bounding boxes, temporary anonymous IDs (`Person #101+`), movement paths, and a side panel listing live people, movement direction (`Walking`, `Standing`, `Moving Left/Right`), nearby objects, and real-time alert cues. Once the first pass finishes, detections, tracks, and candidate incidents/evidence are automatically persisted to PostgreSQL.
-   - **Video Replay Mode**: Switches to native HTML5 video streaming (with HTTP Range seeking) plus a sampled annotated frame timeline.
-4. **Evaluate Alerts On Demand**
-   - Click **Check for Alerts** at any time to run the temporal event engine across sampled frames (`sample_count`), evaluate active **Smart Rules**, and store evidence snapshots, clips, and face crops for review.
-
-### 5. Create Natural-Language Smart Rules & Search (**Smart Rules**)
 1. Navigate to **Smart Rules**.
-2. Enter a plain-English rule prompt (examples):
-   - *"Alert me if someone enters the restricted storage room after 10 PM."*
+2. Describe what you want flagged in ordinary language (examples):
    - *"Alert me if someone takes an object and puts it in their pocket."*
    - *"Alert me when a bag or box is left unattended."*
-3. Click **Preview Rule** to inspect the schema-validated JSON draft, matched camera/zone, schedule, and validation notes. Rules remain disabled drafts until an administrator clicks **Approve & Turn On Rule**.
-4. Switch to **Search Past Alerts** to query historical incidents using ordinary language (e.g., *"Show all possible concealment events today"*).
+   - *"Alert me if someone enters the restricted storage room after 10 PM."*
+   - *"Alert me if there is something suspicious."*
+3. Click **Preview Rule** to inspect the schema-validated rule, schedule, target class, and validation notes. Rules remain disabled drafts until an administrator clicks **Approve & Turn On Rule**.
+   - *Tip:* If a rule references a specific camera (`Camera #1`, `CAM-AISLE-01`) or ROI zone (`restricted_storage`), register that camera and zone first or add them in Step 4A before drafting camera-specific rules.
 
 > See [docs/smart_rules.md](docs/smart_rules.md) for supported event types and parser scope.
 
-### 6. Review Alerts & Visual Evidence (**Alerts**)
-1. Navigate to **Alerts**.
-2. Filter alerts by **Event Category**, **Review Status**, **Camera**, or **From / To Date & Time**, and page through results.
-3. Inspect the face-blurred **Evidence Snapshot**, **Associated Evidence Clip**, timeline observations, confidence breakdown, and uncertainty notes.
-4. Click **Reveal Face Capture** (restricted to authorized reviewers/operators/admins and audit-logged) to inspect the portrait crop when available.
-5. Add reviewer notes and record a decision: **Mark Reviewed**, **Escalate**, **Needs Investigation**, or **Dismiss False Alert**.
+### 4. Configure Live CCTV Cameras OR Upload Offline Video
+
+Once your settings and active Smart Rules are ready, choose how to feed video into SentinelSight:
+
+#### Option A: Configure & Monitor Live CCTV Streams (RTSP / IP Cameras)
+1. **Register a Live Camera (**Cameras**)**
+   - Click **Register Camera** and fill in **Camera Code** (e.g. `CAM-AISLE-01`), **Camera Name**, **Physical Location**, and **Target Inference FPS** (`1`–`30`).
+   - Set **Source Type** to **Authorized RTSP Stream** (`rtsp`)—or **Local Staging File** (`file`) for a staged video inside `STORAGE_ROOT`.
+   - Enter **Stream URL** (e.g. `rtsp://operator:password@192.168.1.50:554/stream1`). Credentials are encrypted at rest (`SECRET_KEY`) and redacted in responses/logs.
+   - Click **Save Camera**, then click **Test** on the camera row to verify resolution, FPS, and connectivity (`connected`).
+   - Click **Zones** on the camera row to draw/save polygon regions (`restricted_area`, `shelf`, `checkout`, `entrance`).
+2. **Start Live Ingestion & Watch Real-Time Tracking (**Watch & Track** → **Live Cameras**)**
+   - Open **Watch & Track** and select **Live Cameras**.
+   - Pick **Single** or **Grid** view, select your camera, and click **Start Live Feed** to start the bounded-queue RTSP worker (with live object detection, ByteTrack tracking, automatic reconnection, and browser MJPEG streaming).
+   - Click **Stop** to halt live ingestion when finished.
+
+#### Option B: Upload & Analyze Offline Recorded Video
+1. *(Optional)* **Link a Camera & Zones**: In **Cameras**, register a **Recorded MP4 Upload** (`upload`) camera and configure polygon **Zones** if evaluating spatial zone rules on recorded footage.
+2. **Upload Video (**Watch & Track** → **Uploaded Videos**)**
+   - Open **Watch & Track** -> **Uploaded Videos**.
+   - Select your `.mp4`, `.mov`, `.avi`, `.mkv`, or `.webm` file under **Upload a CCTV Video (MP4, MOV, AVI)**, optionally select a **Camera Location (Optional)**, and click **Upload & Track Live**.
+3. **Watch Tracking or Replay & Trigger Alert Evaluation**
+   - **Live Tracking**: Plays frames through detection + ByteTrack (`Play Live Tracking`, `Stop`, `Restart`), displaying bounding boxes, temporary anonymous IDs (`Person #101+`), trajectories, and live movement/alert updates. On completion of a pass, tracks and candidate incidents are automatically persisted.
+   - **Video Replay**: Plays the original recording with HTTP Range seeking and sampled annotated timeline frames.
+   - Click **Check for Alerts** at any time to evaluate sampled frames immediately against the temporal state machine and active Smart Rules.
+
+### 5. Review Alerts, Face Captures & Evidence Clips (**Alerts**)
+1. Navigate to **Alerts** (or click a live WebSocket notification toast when an alert arrives).
+2. Filter by **Event Category**, **Review Status**, **Camera**, or **From / To Date & Time**, and page through results.
+3. Inspect the face-blurred **Evidence Snapshot**, **Associated Evidence Clip**, AI observations, confidence breakdown, and uncertainty notes.
+4. Click **Reveal Face Capture** (available to `admin`, `reviewer`, and `operator` roles; audit-logged) to view the cropped face of the tracked person associated with the alert.
+5. Add **Reviewer Notes** and choose **Mark Reviewed**, **Needs Investigation**, **Escalate**, or **Dismiss False Alert**.
+6. You can also search past alerts anytime from **Smart Rules** → **Search Past Alerts** (e.g., *"Show all possible concealment events today"*).
+
+---
+
+## Additional Features
+
+- **Alert Person Face Capture (InsightFace SCRFD-10GF, Detection-Only)**: Whenever an alert is generated for a tracked person, SentinelSight captures a portrait crop of that person's face (`person_face`) using **InsightFace SCRFD** (with automatic upper-head fallback if no clear face is detected). Hidden behind **Reveal Face Capture** for authorized reviewers/operators/admins, with full audit logging and zero face recognition or biometric databases.
+- **Privacy-First Face-Blurred Snapshots**: Overview evidence thumbnails automatically blur detected faces by default (`Blur Faces` toggle in **Settings**).
+- **Live WebSocket Alert Push**: Newly committed incidents trigger instant browser toast alerts and unread counter updates without manual refresh.
+- **Natural-Language Incident Search**: Query past events using plain English via **Smart Rules → Search Past Alerts**, compiled safely into parameterized PostgreSQL queries.
+- **Pre/Post-Event H.264 Evidence Clips & Automated Retention Cleanup**: Slices contextual `.mp4` video clips around flagged windows with configurable expiration (`Keep Clips For (days)`) and one-click purge (**Clean Up Expired Clips**).
+- **MinIO / S3 or Local Storage with HTTP Range Streaming**: Supports both local development disk and S3-compatible MinIO buckets with byte-range seeking for browser playback.
+- **Immutable Security Audit Trail & Pipeline Benchmarking**: Inspect every login, camera update, rule change, and evidence/face access in **Settings → Security Audit Trail**, and measure end-to-end FPS via **Run Speed Check**.
 
 ---
 
@@ -222,7 +228,7 @@ npm run test:e2e
 
 ## Model Training & Evaluation
 
-Custom activity datasets and reproducible VideoMAE fine-tuning scripts live in [training/](file:///Users/sanju/Desktop/CCTV/training):
+Custom activity datasets and reproducible VideoMAE fine-tuning scripts live in [training/](training):
 
 1. Annotate authorized/consented clips in CVAT format following [docs/dataset_guide.md](docs/dataset_guide.md).
 2. Validate manifests and generate train/val/test splits: `training/scripts/prepare_dataset.py`.
