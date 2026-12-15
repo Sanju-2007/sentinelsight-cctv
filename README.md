@@ -138,16 +138,41 @@ Open `http://127.0.0.1:5173` (or `http://localhost:5173`) in your browser.
 4. Adjust **Detection Sensitivity**, **Playback Tracking FPS**, **Alert Cooldown**, **Keep Clips For (days)**, and **Blur Faces** thumbnails, then click **Save**.
 5. Use **Run Speed Check** to benchmark detector/tracker FPS, **Clean Up Expired Clips** to enforce retention deadlines, and **Security Audit Trail** to inspect recent evidence access and admin activity.
 
-### 3. Register Cameras & Polygon Zones (**Cameras**)
-1. Navigate to **Cameras** and click **Register Camera**.
-2. Register either an authorized **RTSP / HTTP IP Camera** (`rtsp://...`) or an **Upload** camera for recorded footage, then click **Test Connection** to verify reachability and resolution.
-3. Add polygon ROI zones (`restricted_area`, `shelf`, `checkout`, `entrance`) to enable spatial rules such as restricted-zone entry or dwell detection.
+### 3. Configure & Run Live CCTV Streams (RTSP / IP Cameras)
 
-### 4. Monitor Live Tracking & Flag Alerts (**Watch & Track**)
-1. Navigate to **Watch & Track**.
-2. Upload an MP4/MOV/AVI/MKV/WEBM video file (or switch to **Live IP Camera** for configured RTSP feeds).
-3. Watch real-time annotated playback showing bounding boxes, temporary anonymous track IDs (`Person #101+`), and movement status (`Walking`, `Standing`, `Moving Left/Right`).
-4. Incidents and evidence assets are captured automatically after a full pass—or click **Check for Alerts** to evaluate sampled frames immediately and inspect detections/trajectories.
+Use this workflow to monitor live IP cameras continuously via RTSP/HTTP feeds:
+
+1. **Register a Live Camera (**Cameras**)**
+   - Click **Register Camera** and fill in:
+     - **Camera Code** (e.g. `CAM-AISLE-01`), **Camera Name**, **Physical Location**, and **Target Inference FPS** (`1`–`30`).
+     - **Source Type**: Select **Authorized RTSP Stream** (`rtsp`)—or select **Local Staging File** (`file`) for a staged video file residing inside `STORAGE_ROOT` (arbitrary OS paths and metadata IPs are blocked for security).
+     - **Stream URL**: Enter your RTSP/HTTP stream URI (e.g. `rtsp://operator:password@192.168.1.50:554/stream1`). Embedded credentials are automatically encrypted at rest (`SECRET_KEY`) and redacted in API responses and logs.
+   - Click **Save Camera**.
+2. **Verify Stream Reachability & Configure ROI Zones**
+   - In **Cameras**, click **Test** on the camera row to probe the RTSP stream via OpenCV and confirm resolution, FPS, and status (`connected`).
+   - Click **Zones** on the camera row to define normalized polygon regions (`restricted_area`, `shelf`, `checkout`, `entrance`) used by spatial rules such as restricted-area entry and zone dwell.
+3. **Start Live Ingestion & Watch Real-Time Tracking (**Watch & Track** -> **Live Cameras**)**
+   - Switch to the **Live Cameras** tab inside **Watch & Track**.
+   - Choose **Single** or **Grid** layout, select your camera, and click **Test** (optional quick probe) or **Start Live Feed**.
+   - Starting the feed launches a bounded-queue ingestion worker (`FRAME_QUEUE_MAX_SIZE`, automatic exponential-backoff reconnection up to `RTSP_RECONNECT_MAX_DELAY_SEC`) with live object detection and ByteTrack person tracking enabled, streaming browser-compatible MJPEG video (`/api/v1/cameras/{camera_id}/stream`).
+   - Click **Stop** when you want to halt live ingestion for that camera.
+
+---
+
+### 4. Offline Video Upload, Replay & Incident Analysis
+
+Use this workflow to analyze recorded `.mp4`, `.mov`, `.avi`, `.mkv`, or `.webm` surveillance footage without needing a live RTSP camera:
+
+1. *(Optional)* **Link a Logical Camera Location & Zones**
+   - In **Cameras**, click **Register Camera** with **Source Type** = **Recorded MP4 Upload** (`upload`, leave **Stream URL** empty) and define polygon ROI zones if you want spatial rules evaluated against your recorded footage.
+2. **Upload Recorded Footage (**Watch & Track** -> **Uploaded Videos**)**
+   - Open **Watch & Track** and ensure **Uploaded Videos** is selected.
+   - Choose your video file under **Upload a CCTV Video (MP4, MOV, AVI)**, optionally assign a **Camera Location (Optional)**, and click **Upload & Track Live**.
+3. **Inspect Live Annotated Tracking or Standard Replay**
+   - **Live Tracking Mode**: Plays frames through the live detector + ByteTrack pipeline (`Play Live Tracking`, `Stop`, `Restart`), displaying bounding boxes, temporary anonymous IDs (`Person #101+`), movement paths, and a side panel listing live people, movement direction (`Walking`, `Standing`, `Moving Left/Right`), nearby objects, and real-time alert cues. Once the first pass finishes, detections, tracks, and candidate incidents/evidence are automatically persisted to PostgreSQL.
+   - **Video Replay Mode**: Switches to native HTML5 video streaming (with HTTP Range seeking) plus a sampled annotated frame timeline.
+4. **Evaluate Alerts On Demand**
+   - Click **Check for Alerts** at any time to run the temporal event engine across sampled frames (`sample_count`), evaluate active **Smart Rules**, and store evidence snapshots, clips, and face crops for review.
 
 ### 5. Create Natural-Language Smart Rules & Search (**Smart Rules**)
 1. Navigate to **Smart Rules**.
