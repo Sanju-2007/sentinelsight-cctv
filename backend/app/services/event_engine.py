@@ -59,7 +59,20 @@ ACTIVITY_TO_INCIDENT_CATEGORY: dict[str, tuple[str, str]] = {
     "FALLING": ("person_fall", "possible_person_fall"),
     "SHELF_INTERACTION": ("unusual_shelf_interaction", "unusual_shelf_interaction"),
     "ZONE_DWELL": ("zone_dwell", "zone_dwell"),
+    "HAND_RAISED": ("hand_raised", "hand_raised_detected"),
+    "JUMPING": ("jumping", "jumping_detected"),
+    "RUNNING": ("running", "running_detected"),
+    "PHYSICAL_ALTERCATION": ("physical_altercation", "possible_physical_altercation"),
 }
+
+
+def resolve_activity_incident_mapping(activity_label: str) -> tuple[str, str]:
+    """Map built-in or VideoMAE dynamic activity labels to (rule_event_type, incident_category)."""
+    norm = activity_label.strip().upper()
+    if norm in ACTIVITY_TO_INCIDENT_CATEGORY:
+        return ACTIVITY_TO_INCIDENT_CATEGORY[norm]
+    slug = norm.lower().replace(" ", "_")
+    return ("custom_action", f"custom_action_{slug}"[:96])
 
 
 def is_timestamp_in_schedule(ts_utc: datetime, schedule: dict | None) -> bool:
@@ -103,14 +116,22 @@ _SUSPICIOUS_ELIGIBLE_TYPES = frozenset(
 
 
 EXPLICIT_RULE_ONLY_ACTIVITIES = frozenset(
-    {"WALKING", "ZONE_DWELL", "SHELF_INTERACTION", "LEAVING_OBJECT"}
+    {
+        "WALKING",
+        "ZONE_DWELL",
+        "SHELF_INTERACTION",
+        "LEAVING_OBJECT",
+        "HAND_RAISED",
+        "JUMPING",
+        "RUNNING",
+    }
 )
 
 
 def should_emit_incident(
     is_normal: bool, activity_label: str, matched_rule
 ) -> bool:
-    """Only escalate routine, object-holding, or left-on-table cues when an active Smart Rule matches."""
+    """Only escalate routine, posture/kinematic, or custom action cues when an active Smart Rule matches."""
     if matched_rule is not None:
         return True
     if is_normal or activity_label in EXPLICIT_RULE_ONLY_ACTIVITIES:
@@ -125,22 +146,57 @@ def candidate_rule_event_types(rule_event_type: str) -> list[str]:
         candidates.append("zone_dwell")
     elif rule_event_type in _SUSPICIOUS_ELIGIBLE_TYPES:
         candidates.append("suspicious_activity")
+    if "custom_action" not in candidates:
+        candidates.append("custom_action")
     return candidates
 
 
 _GENERIC_INTENT_KEYWORDS = frozenset(
-    {"suspicious", "object", "restricted", "fall", "pocket", "bag"}
+    {
+        "suspicious",
+        "object",
+        "restricted",
+        "fall",
+        "pocket",
+        "bag",
+        "hand",
+        "jump",
+        "run",
+        "fight",
+        "altercation",
+    }
 )
+
+
+def _action_term_matches(term: str, haystack: str) -> bool:
+    """Match an action term or its stripped verb root cleanly against normalized evidence text."""
+    t = term.strip().lower().replace("_", " ")
+    if not t:
+        return False
+    if t in haystack:
+        return True
+    if t.endswith("ing") and len(t) >= 6:
+        if t[:-3] in haystack:
+            return True
+        if len(t) >= 7 and t[-4] == t[-5] and t[:-4] in haystack:
+            return True
+    elif t.endswith("ed") and len(t) >= 5 and t[:-2] in haystack:
+        return True
+    elif t.endswith("s") and len(t) >= 4 and t[:-1] in haystack:
+        return True
+    return False
 
 
 def rule_matches_conditions(
     conditions: dict | None,
     evidence_objects: tuple[str, ...] | list[str] = (),
     evidence_summary: str = "",
+    activity_label: str = "",
+    rule_event_type: str = "",
 ) -> bool:
-    """Enforce optional watched_objects and keyword constraints defined in rule.conditions."""
+    """Enforce optional watched_objects, watched_actions, and keyword constraints in rule.conditions."""
     if not conditions or not isinstance(conditions, dict):
-        return True
+        return rule_event_type != "custom_action"
 
     watched = [
         str(obj).strip().upper()
@@ -152,6 +208,17 @@ def rule_matches_conditions(
         if not observed or not (observed & set(watched)):
             return False
 
+    haystack = f"{activity_label} {evidence_summary} {' '.join(evidence_objects)}".lower().replace("_", " ")
+
+    watched_actions = [
+        str(act).strip().lower()
+        for act in (conditions.get("watched_actions") or [])
+        if str(act).strip()
+    ]
+    if watched_actions:
+        if not any(_action_term_matches(act, haystack) for act in watched_actions):
+            return False
+
     raw_keywords = [
         str(kw).strip().lower()
         for kw in (conditions.get("keywords") or [])
@@ -159,9 +226,11 @@ def rule_matches_conditions(
     ]
     specific_keywords = [kw for kw in raw_keywords if kw not in _GENERIC_INTENT_KEYWORDS]
     if specific_keywords:
-        haystack = f"{evidence_summary} {' '.join(evidence_objects)}".lower()
-        if not any(kw in haystack for kw in specific_keywords):
+        if not any(_action_term_matches(kw, haystack) for kw in specific_keywords):
             return False
+    elif rule_event_type == "custom_action" and not watched_actions and not watched:
+        # Never let an empty custom_action rule match unrelated routine activities
+        return False
 
     return True
 
@@ -175,6 +244,7 @@ def select_matching_active_rule(
     evidence_objects: tuple[str, ...] | list[str] = (),
     evidence_summary: str = "",
     target_class: str | None = None,
+    activity_label: str = "",
 ):
     """Select highest-priority matching rule (exact match first, enforcing rule.conditions)."""
     allowed = set(candidate_rule_event_types(rule_event_type))
@@ -198,6 +268,8 @@ def select_matching_active_rule(
             getattr(rule, "conditions", None),
             evidence_objects=evidence_objects,
             evidence_summary=evidence_summary,
+            activity_label=activity_label,
+            rule_event_type=str(rule.event_type),
         ):
             continue
         return rule
@@ -213,8 +285,9 @@ async def _find_matching_active_rule(
     evidence_objects: tuple[str, ...] | list[str] = (),
     evidence_summary: str = "",
     target_class: str | None = None,
+    activity_label: str = "",
 ) -> tuple[MonitoringRule | None, bool]:
-    """Find matching active rule (exact type first, then catch-all suspicious_activity)."""
+    """Find matching active rule (exact type first, then catch-all suspicious/custom_action)."""
     candidate_types = candidate_rule_event_types(rule_event_type)
     res = await db.execute(
         select(MonitoringRule).where(
@@ -231,6 +304,7 @@ async def _find_matching_active_rule(
         evidence_objects=evidence_objects,
         evidence_summary=evidence_summary,
         target_class=target_class,
+        activity_label=activity_label,
     )
     return matched, False
 
@@ -373,9 +447,9 @@ async def evaluate_frame_batches_for_incidents(
     for pos_idx, (frame_idx, offset_sec, boxes) in enumerate(inferred):
         frame_ts = base_ts + timedelta(seconds=offset_sec)
         tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
-        wrist_flags = (
+        pose_cues = (
             await asyncio.to_thread(
-                activity_manager.estimate_wrist_hip_flags,
+                activity_manager.estimate_pose_cues,
                 frames_for_models[pos_idx],
                 tracked,
             )
@@ -384,12 +458,14 @@ async def evaluate_frame_batches_for_incidents(
         )
         t_inputs = []
         for t in tracked:
+            wrist_hip, hand_up = pose_cues.get(t.local_track_label, (False, False))
             t_inputs.append(
                 FrameTrackInput(
                     t.local_track_label,
                     t.bbox_xyxy,
                     t.confidence,
-                    pose_wrist_near_hip=wrist_flags.get(t.local_track_label, False),
+                    pose_wrist_near_hip=wrist_hip,
+                    pose_hand_raised=hand_up,
                 )
             )
             entry = track_meta.setdefault(
@@ -471,10 +547,9 @@ async def evaluate_frame_batches_for_incidents(
     detector_version = detection_manager.health().version
 
     for act in activities:
-        mapping = ACTIVITY_TO_INCIDENT_CATEGORY.get(act.activity_label)
-        if mapping is None:
-            continue
-        rule_event_type, incident_category = mapping
+        rule_event_type, incident_category = resolve_activity_incident_mapping(
+            act.activity_label
+        )
 
         matched_zone = zone_map.get(act.zone_key) if act.zone_key else None
         event_start_ts = base_ts + timedelta(seconds=act.start_sec)
@@ -489,6 +564,7 @@ async def evaluate_frame_batches_for_incidents(
             evidence_objects=act.evidence_objects,
             evidence_summary=act.evidence_summary,
             target_class="PERSON" if act.track_label else "OBJECT",
+            activity_label=act.activity_label,
         )
         # Routine movement, holding an object, or setting an object on a table
         # only trigger alerts when explicitly covered by an active Smart Rule.

@@ -136,26 +136,18 @@ class RTMPoseOnnxProvider:
             py = round(y1 + (ky / max(simcc_y.shape[1], 1)) * crop_h, 2)
             keypoints.append((px, py, round(conf, 4)))
 
-        left_wrist = (
-            (keypoints[9][0], keypoints[9][1])
-            if len(keypoints) > 9 and keypoints[9][2] >= self.keypoint_threshold
-            else None
-        )
-        right_wrist = (
-            (keypoints[10][0], keypoints[10][1])
-            if len(keypoints) > 10 and keypoints[10][2] >= self.keypoint_threshold
-            else None
-        )
-        left_hip = (
-            (keypoints[11][0], keypoints[11][1])
-            if len(keypoints) > 11 and keypoints[11][2] >= self.keypoint_threshold
-            else None
-        )
-        right_hip = (
-            (keypoints[12][0], keypoints[12][1])
-            if len(keypoints) > 12 and keypoints[12][2] >= self.keypoint_threshold
-            else None
-        )
+        def _kp(idx: int) -> tuple[float, float] | None:
+            if len(keypoints) > idx and keypoints[idx][2] >= self.keypoint_threshold:
+                return (keypoints[idx][0], keypoints[idx][1])
+            return None
+
+        nose = _kp(0)
+        left_shoulder = _kp(5)
+        right_shoulder = _kp(6)
+        left_wrist = _kp(9)
+        right_wrist = _kp(10)
+        left_hip = _kp(11)
+        right_hip = _kp(12)
         aspect = round(crop_w / max(crop_h, 1.0), 3)
         return PoseKeypoints(
             keypoints_xyc=tuple(keypoints),
@@ -165,4 +157,7 @@ class RTMPoseOnnxProvider:
             model_version=self.version,
             left_hip_xy=left_hip,
             right_hip_xy=right_hip,
+            nose_xy=nose,
+            left_shoulder_xy=left_shoulder,
+            right_shoulder_xy=right_shoulder,
         )

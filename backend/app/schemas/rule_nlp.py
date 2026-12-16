@@ -13,8 +13,28 @@ ALLOWED_EVENT_TYPES = (
     "person_fall",
     "zone_dwell",
     "unusual_shelf_interaction",
+    "hand_raised",
+    "jumping",
+    "running",
+    "physical_altercation",
     "suspicious_activity",
+    "custom_action",
 )
+
+EventTypeLiteral = Literal[
+    "zone_entry",
+    "possible_item_concealment",
+    "unattended_object",
+    "person_fall",
+    "zone_dwell",
+    "unusual_shelf_interaction",
+    "hand_raised",
+    "jumping",
+    "running",
+    "physical_altercation",
+    "suspicious_activity",
+    "custom_action",
+]
 
 
 class NLPRuleSchedule(BaseModel):
@@ -30,15 +50,7 @@ class NLPValidatedRuleDraft(BaseModel):
 
     rule_name: str = Field(min_length=3, max_length=160)
     description: str | None = Field(default=None, max_length=500)
-    event_type: Literal[
-        "zone_entry",
-        "possible_item_concealment",
-        "unattended_object",
-        "person_fall",
-        "zone_dwell",
-        "unusual_shelf_interaction",
-        "suspicious_activity",
-    ]
+    event_type: EventTypeLiteral
     target: str = Field(default="person", min_length=2, max_length=64)
     camera_code: str | None = None
     zone_id: str | None = None
@@ -53,15 +65,7 @@ class MonitoringRuleCreate(BaseModel):
 
     rule_name: str = Field(min_length=3, max_length=160)
     description: str | None = Field(default=None, max_length=500)
-    event_type: Literal[
-        "zone_entry",
-        "possible_item_concealment",
-        "unattended_object",
-        "person_fall",
-        "zone_dwell",
-        "unusual_shelf_interaction",
-        "suspicious_activity",
-    ]
+    event_type: EventTypeLiteral
     target_class: str = Field(default="person", max_length=64)
     camera_id: UUID | None = None
     zone_id: UUID | None = None

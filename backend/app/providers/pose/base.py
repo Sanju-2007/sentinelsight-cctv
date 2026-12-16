@@ -21,6 +21,9 @@ class PoseKeypoints:
     model_version: str
     left_hip_xy: tuple[float, float] | None = None
     right_hip_xy: tuple[float, float] | None = None
+    nose_xy: tuple[float, float] | None = None
+    left_shoulder_xy: tuple[float, float] | None = None
+    right_shoulder_xy: tuple[float, float] | None = None
 
 
 def wrist_near_hip_or_pocket(
@@ -48,6 +51,47 @@ def wrist_near_hip_or_pocket(
         person_bbox[0] <= wx <= person_bbox[2] and hip_y_min <= wy <= hip_y_max
         for wx, wy in wrists
     )
+
+
+def hand_raised_above_shoulder(
+    pose: PoseKeypoints, person_bbox: tuple[float, float, float, float]
+) -> bool:
+    """Return True if a confident wrist keypoint is raised above shoulder/nose or upper torso band."""
+    ph = max(1.0, person_bbox[3] - person_bbox[1])
+    wrists = [w for w in (pose.left_wrist_xy, pose.right_wrist_xy) if w is not None]
+    if not wrists:
+        return False
+
+    shoulders = [
+        s for s in (pose.left_shoulder_xy, pose.right_shoulder_xy) if s is not None
+    ]
+    if not shoulders and len(pose.keypoints_xyc) >= 7:
+        for idx in (5, 6):
+            kx, ky, kc = pose.keypoints_xyc[idx]
+            if kc >= 0.30:
+                shoulders.append((kx, ky))
+
+    nose = pose.nose_xy
+    if nose is None and len(pose.keypoints_xyc) >= 1:
+        nx, ny, nc = pose.keypoints_xyc[0]
+        if nc >= 0.30:
+            nose = (nx, ny)
+
+    if shoulders:
+        min_shoulder_y = min(sy for _, sy in shoulders)
+        if any(wy <= min_shoulder_y - 0.03 * ph for _, wy in wrists):
+            return True
+    if nose is not None:
+        if any(wy <= nose[1] + 0.04 * ph for _, wy in wrists):
+            return True
+
+    if not shoulders and nose is None:
+        upper_y = person_bbox[1] + 0.32 * ph
+        return any(
+            person_bbox[0] <= wx <= person_bbox[2] and wy <= upper_y
+            for wx, wy in wrists
+        )
+    return False
 
 
 @dataclass(frozen=True)

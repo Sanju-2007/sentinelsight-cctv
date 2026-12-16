@@ -157,6 +157,9 @@ export function IncidentsPage({
             <option value="unusual_shelf_interaction">Unusual Shelf Interaction</option>
             <option value="zone_dwell_detected">Extended Stay in Zone</option>
             <option value="holding_object_detected">Holding Object Detected</option>
+            <option value="hand_raised_detected">Hand Raised / Waving</option>
+            <option value="jumping_detected">Jumping Activity</option>
+            <option value="running_detected">Running Activity</option>
             <option value="suspicious_activity_detected">Suspicious Activity</option>
             <option value="possible_physical_altercation">Possible Physical Altercation</option>
           </select>

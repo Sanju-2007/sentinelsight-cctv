@@ -1022,3 +1022,117 @@ async def test_ws_notifications_broadcast_after_db_commit(
         ws_notification_manager.broadcast_json = orig_broadcast  # type: ignore[method-assign]
         detection_manager.set_provider(orig_det)
 
+
+@pytest.mark.asyncio
+async def test_nlp_open_action_rules_hand_raise_jump_run_and_custom(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Smart Rules interpret lifting a hand, jumping, running, and custom actions cleanly and require activation."""
+    from types import SimpleNamespace
+    from app.services.event_engine import (
+        resolve_activity_incident_mapping,
+        select_matching_active_rule,
+        should_emit_incident,
+    )
+
+    nlp_manager.set_provider(None)
+
+    cases = [
+        ("Alert me if someone lifts a hand.", "hand_raised"),
+        ("Notify me if anyone is jumping.", "jumping"),
+        ("Alert me if someone is running.", "running"),
+        ("Alert me if someone starts fighting.", "physical_altercation"),
+        ("Alert me if someone is clapping.", "custom_action"),
+    ]
+    created_rule_ids: list[str] = []
+    for prompt_text, expected_type in cases:
+        resp = await client.post(
+            "/api/v1/nlp/interpret",
+            json={"prompt": prompt_text, "save_as_draft": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["is_valid"] is True, f"Expected valid parse for {prompt_text!r}"
+        assert body["proposed_rule"]["event_type"] == expected_type
+        assert body["draft_rule"] is not None
+        created_rule_ids.append(body["draft_rule"]["id"])
+        if expected_type == "custom_action":
+            assert "clapping" in body["proposed_rule"]["conditions"]["watched_actions"]
+
+    # Verify custom_action matching filters strictly by watched_actions and never catches WALKING
+    clap_rule = SimpleNamespace(
+        id="r-clap",
+        rule_name="Clapping Rule",
+        event_type="custom_action",
+        target_class="person",
+        camera_id=None,
+        zone_id=None,
+        schedule={"start": "00:00", "end": "23:59", "timezone": "Asia/Kolkata"},
+        conditions={"watched_actions": ["clapping"], "keywords": ["clapping"]},
+    )
+    now = datetime.now(UTC)
+
+    walk_type, _ = resolve_activity_incident_mapping("WALKING")
+    assert (
+        select_matching_active_rule(
+            [clap_rule],
+            rule_event_type=walk_type,
+            camera_id=None,
+            zone_id=None,
+            event_ts=now,
+            evidence_summary="Person #101 tracked walking.",
+            target_class="PERSON",
+            activity_label="WALKING",
+        )
+        is None
+    )
+
+    clap_type, clap_cat = resolve_activity_incident_mapping("CLAPPING")
+    assert clap_type == "custom_action"
+    assert clap_cat == "custom_action_clapping"
+    matched_clap = select_matching_active_rule(
+        [clap_rule],
+        rule_event_type=clap_type,
+        camera_id=None,
+        zone_id=None,
+        event_ts=now,
+        evidence_summary="Clip action prediction 'CLAPPING' (raw: clapping hands).",
+        target_class="PERSON",
+        activity_label="CLAPPING",
+    )
+    assert matched_clap is clap_rule
+
+    # HAND_RAISED / JUMPING / RUNNING never alert without an active matching rule
+    assert should_emit_incident(True, "HAND_RAISED", None) is False
+    assert should_emit_incident(True, "JUMPING", None) is False
+    assert should_emit_incident(True, "RUNNING", None) is False
+
+    hand_rule = SimpleNamespace(
+        id="r-hand",
+        rule_name="Hand Raised Rule",
+        event_type="hand_raised",
+        target_class="person",
+        camera_id=None,
+        zone_id=None,
+        schedule={"start": "00:00", "end": "23:59", "timezone": "Asia/Kolkata"},
+        conditions={"watched_actions": [], "keywords": ["hand"]},
+    )
+    hand_type, hand_cat = resolve_activity_incident_mapping("HAND_RAISED")
+    assert hand_type == "hand_raised"
+    assert hand_cat == "hand_raised_detected"
+    matched_hand = select_matching_active_rule(
+        [hand_rule],
+        rule_event_type=hand_type,
+        camera_id=None,
+        zone_id=None,
+        event_ts=now,
+        evidence_summary="Person #101 raised a hand above shoulder/head level.",
+        target_class="PERSON",
+        activity_label="HAND_RAISED",
+    )
+    assert matched_hand is hand_rule
+    assert should_emit_incident(True, "HAND_RAISED", matched_hand) is True
+
+    for rid in created_rule_ids:
+        await client.delete(f"/api/v1/rules/{rid}")
+

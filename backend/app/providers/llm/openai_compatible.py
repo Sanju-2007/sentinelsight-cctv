@@ -16,18 +16,23 @@ logger = logging.getLogger("sentinelsight.llm")
 RULE_SYSTEM_PROMPT = (
     "You are a surveillance rule parser. Convert the user's request into a single JSON object "
     "with keys: rule_name, description, event_type (one of: zone_entry, possible_item_concealment, "
-    "unattended_object, person_fall, zone_dwell, unusual_shelf_interaction, suspicious_activity), target (e.g. person), "
+    "unattended_object, person_fall, zone_dwell, unusual_shelf_interaction, hand_raised, jumping, "
+    "running, physical_altercation, suspicious_activity, custom_action), target (e.g. person or object), "
     "camera_code (string or null), zone_id (string or null), schedule ({start: HH:MM, end: HH:MM, timezone}), "
-    "notification_enabled (bool), human_review_required (bool). Never output SQL or code. Return JSON only."
+    "conditions ({require_temporal_confirmation: bool, watched_objects: list[str], "
+    "watched_actions: list[str], keywords: list[str]}), notification_enabled (bool), "
+    "human_review_required (bool). Use custom_action with watched_actions for arbitrary observable "
+    "actions like clapping, crouching, climbing, etc. Never output SQL or code. Return JSON only."
 )
 
 SEARCH_SYSTEM_PROMPT = (
     "You are an incident search parser. Convert the user's request into a single JSON object "
     "with keys: event_category (possible_item_concealment, possible_restricted_area_entry, "
-    "unattended_object_detected, possible_person_fall, unusual_shelf_interaction, suspicious_activity, or null), "
-    "camera_code (string or null), review_status (pending_review, reviewed, dismissed, escalated, or null), "
-    "start_time_utc (ISO8601 string or null), end_time_utc (ISO8601 string or null), keywords (list of strings). "
-    "Return JSON only."
+    "unattended_object_detected, possible_person_fall, unusual_shelf_interaction, "
+    "hand_raised_detected, jumping_detected, running_detected, possible_physical_altercation, "
+    "suspicious_activity, or null), camera_code (string or null), review_status "
+    "(pending_review, reviewed, dismissed, escalated, or null), start_time_utc (ISO8601 string or null), "
+    "end_time_utc (ISO8601 string or null), keywords (list of strings). Return JSON only."
 )
 
 
@@ -121,6 +126,51 @@ _RULE_INTENT_TABLE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "hand_raised",
+        "Hand Raised / Waving Detection",
+        (
+            "hand raised",
+            "hands raised",
+            "hands up",
+            "hand up",
+            "arm raised",
+            "arms up",
+            "waving",
+            "wave",
+        ),
+    ),
+    (
+        "jumping",
+        "Jumping Activity Alert",
+        ("jump", "jumping", "jumps", "jumped", "leap", "leaping", "hop", "hopping"),
+    ),
+    (
+        "running",
+        "Running / Fast Movement Alert",
+        ("run", "running", "runs", "sprint", "sprinting", "jog", "jogging", "fleeing", "chasing"),
+    ),
+    (
+        "physical_altercation",
+        "Possible Physical Altercation",
+        (
+            "fight",
+            "fighting",
+            "altercation",
+            "punch",
+            "punching",
+            "hit",
+            "hitting",
+            "slap",
+            "slapping",
+            "kick",
+            "kicking",
+            "assault",
+            "wrestling",
+            "brawl",
+            "scuffle",
+        ),
+    ),
+    (
         "person_fall",
         "Person Fall Detection",
         ("fall", "falling", "collapsed", "slipped", "fell down"),
@@ -151,6 +201,132 @@ _RULE_INTENT_TABLE: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+_HAND_RAISE_RE = re.compile(
+    r"\b(?:lift(?:s|ing|ed)?|rais(?:e|es|ing|ed)?|put(?:s|ting)?)\s+"
+    r"(?:their|his|her|a|the|an|both|one)?\s*(?:up\s+)?(?:hands?|arms?)\b"
+)
+
+_ACTION_STOPWORDS = frozenset(
+    {
+        "alert",
+        "alerts",
+        "notify",
+        "notification",
+        "detect",
+        "detection",
+        "watch",
+        "monitor",
+        "check",
+        "find",
+        "show",
+        "tell",
+        "give",
+        "warn",
+        "keep",
+        "eye",
+        "everything",
+        "around",
+        "here",
+        "there",
+        "something",
+        "anything",
+        "someone",
+        "somebody",
+        "anyone",
+        "anybody",
+        "everyone",
+        "person",
+        "people",
+        "customer",
+        "customers",
+        "user",
+        "whenever",
+        "when",
+        "where",
+        "while",
+        "if",
+        "that",
+        "this",
+        "those",
+        "these",
+        "near",
+        "close",
+        "from",
+        "with",
+        "into",
+        "onto",
+        "inside",
+        "outside",
+        "about",
+        "after",
+        "before",
+        "between",
+        "during",
+        "closing",
+        "today",
+        "yesterday",
+        "tomorrow",
+        "camera",
+        "zone",
+        "area",
+        "room",
+        "please",
+        "also",
+        "just",
+        "only",
+        "like",
+        "doing",
+        "appears",
+        "appeared",
+        "seem",
+        "seems",
+        "start",
+        "starts",
+        "started",
+        "begin",
+        "begins",
+        "their",
+        "them",
+        "they",
+        "his",
+        "her",
+        "she",
+        "have",
+        "has",
+        "had",
+        "does",
+        "are",
+        "was",
+        "were",
+        "will",
+        "would",
+        "could",
+        "should",
+        "can",
+        "may",
+        "might",
+    }
+)
+
+
+def _extract_custom_action_terms(prompt: str) -> list[str]:
+    """Extract specific observable action terms for open-ended custom_action prompts."""
+    cleaned = prompt.lower()
+    cleaned = re.sub(r"\bcamera\s+#?\d+\b", " ", cleaned)
+    cleaned = re.sub(r"\bcam-[a-z0-9_-]+\b", " ", cleaned)
+    cleaned = re.sub(r"\b(?:zone|restricted)_[a-z0-9_]+\b", " ", cleaned)
+    cleaned = re.sub(
+        r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", " ", cleaned
+    )
+    tokens = re.findall(r"[a-z]{3,}", cleaned)
+    result: list[str] = []
+    for tok in tokens:
+        if tok in _ACTION_STOPWORDS or tok in result:
+            continue
+        result.append(tok)
+    return result[:6]
+
+
 def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, Any]:
     """Deterministic safe fallback parser producing schema-valid rule JSON."""
     low = prompt.lower()
@@ -158,11 +334,18 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
 
     event_type = "zone_entry"
     rule_name = "Restricted Zone Entry"
-    for candidate_type, candidate_name, terms in _RULE_INTENT_TABLE:
-        if _matches_any(low, terms):
-            event_type = candidate_type
-            rule_name = candidate_name
-            break
+    matched_builtin = False
+    if _HAND_RAISE_RE.search(low):
+        event_type = "hand_raised"
+        rule_name = "Hand Raised / Waving Detection"
+        matched_builtin = True
+    else:
+        for candidate_type, candidate_name, terms in _RULE_INTENT_TABLE:
+            if _matches_any(low, terms):
+                event_type = candidate_type
+                rule_name = candidate_name
+                matched_builtin = True
+                break
 
     watched_objects: list[str] = []
     # Match concrete object classes only; generic nouns ('item', 'object') stay unconstrained
@@ -226,6 +409,23 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
             matched_zone_key = "shelf_area"
 
     start_hm, end_hm = _extract_time_range(prompt)
+    watched_actions: list[str] = []
+    zone_terms = ("restricted", "zone", "area", "storage", "warehouse", "enter", "enters", "entering", "trespass")
+    has_zone_intent = _matches_any(low, zone_terms) or matched_zone_key is not None
+    if not matched_builtin and not has_zone_intent:
+        custom_terms = _extract_custom_action_terms(prompt)
+        if custom_terms:
+            event_type = "custom_action"
+            watched_actions = custom_terms
+            rule_name = f"Custom Action: {', '.join(t.title() for t in custom_terms[:3])}"[:160]
+
+    extra_keywords = [
+        w
+        for w in ("pocket", "bag", "suspicious", "object", "restricted", "fall", "hand", "jump", "run")
+        if w in low
+    ]
+    keywords = list(dict.fromkeys([*watched_actions, *extra_keywords]))
+
     return {
         "rule_name": rule_name,
         "description": prompt.strip()[:450],
@@ -237,7 +437,8 @@ def deterministic_parse_rule(prompt: str, context: dict[str, Any]) -> dict[str, 
         "conditions": {
             "require_temporal_confirmation": True,
             "watched_objects": watched_objects,
-            "keywords": [w for w in ("pocket", "bag", "suspicious", "object", "restricted", "fall") if w in low],
+            "watched_actions": watched_actions,
+            "keywords": keywords,
         },
         "notification_enabled": True,
         "human_review_required": True,
@@ -264,6 +465,14 @@ def deterministic_parse_search(query: str, context: dict[str, Any]) -> dict[str,
         event_category = "unattended_object_detected"
     elif "fall" in low:
         event_category = "possible_person_fall"
+    elif "hand" in low or "waving" in low:
+        event_category = "hand_raised_detected"
+    elif "jump" in low:
+        event_category = "jumping_detected"
+    elif "run" in low or "sprint" in low:
+        event_category = "running_detected"
+    elif "fight" in low or "punch" in low or "altercation" in low:
+        event_category = "possible_physical_altercation"
     elif "shelf" in low:
         event_category = "unusual_shelf_interaction"
     elif "suspicious" in low or "unusual" in low:

@@ -58,6 +58,7 @@ class FrameTrackInput:
     bbox_xyxy: tuple[float, float, float, float]
     confidence: float
     pose_wrist_near_hip: bool = False
+    pose_hand_raised: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,13 @@ class _TrackTemporalState:
     item_disappeared_frames: int = 0
     item_in_torso_frames: int = 0
     wrist_pocket_frames: int = 0
+    hand_raised_frames: int = 0
+    hand_raised_first_sec: float | None = None
+    heights: list[float] = field(default_factory=list)
+    y_tops: list[tuple[float, float]] = field(default_factory=list)
+    fast_move_streak: int = 0
+    max_fast_move_streak: int = 0
+    fast_move_first_sec: float | None = None
     involved_objects: set[str] = field(default_factory=set)
     last_item_class: str | None = None
     last_item_sec: float | None = None
@@ -198,6 +206,30 @@ class TemporalActivityStateMachine:
             st.last_sec = timestamp_sec
             st.positions.append((timestamp_sec, cx, cy))
             st.aspect_ratios.append(aspect)
+            st.heights.append(h)
+            st.y_tops.append((timestamp_sec, trk.bbox_xyxy[1]))
+
+            if len(st.positions) >= 2:
+                prev_t, prev_cx, prev_cy = st.positions[-2]
+                dt = timestamp_sec - prev_t
+                if 0.05 <= dt <= 2.0:
+                    norm_speed = math.hypot(cx - prev_cx, cy - prev_cy) / (dt * max(40.0, h))
+                    if norm_speed >= 1.25:
+                        st.fast_move_streak += 1
+                        if st.fast_move_first_sec is None:
+                            st.fast_move_first_sec = prev_t
+                        st.max_fast_move_streak = max(
+                            st.max_fast_move_streak, st.fast_move_streak
+                        )
+                    else:
+                        st.fast_move_streak = 0
+
+            if trk.pose_hand_raised:
+                st.hand_raised_frames += 1
+                if st.hand_raised_first_sec is None:
+                    st.hand_raised_first_sec = timestamp_sec
+                if "POSE_HAND_RAISED" not in st.stages:
+                    st.stages.append("POSE_HAND_RAISED")
 
             inside_zones: set[str] = set()
             for z, poly in norm_zones:
@@ -442,6 +474,79 @@ class TemporalActivityStateMachine:
                     )
                 )
 
+            # 2b. Pose raised-hand cue (requires confident upper-body wrist-above-shoulder detections)
+            if st.hand_raised_frames >= 2:
+                activities.append(
+                    ObservableActivityOutput(
+                        activity_label="HAND_RAISED",
+                        track_label=label,
+                        zone_key=st.zones_visited[0] if st.zones_visited else None,
+                        start_sec=st.hand_raised_first_sec or st.first_sec,
+                        end_sec=st.last_sec,
+                        state="POSE_CUE_OBSERVED",
+                        is_normal=True,
+                        is_experimental=False,
+                        confidence=None,
+                        evidence_summary=(
+                            f"{label} raised a hand above shoulder/head level across "
+                            f"{st.hand_raised_frames} sampled frame(s)."
+                        ),
+                        uncertainty_notes=(
+                            "Pose keypoint posture cue; flagged only when an active monitoring rule targets raised hands."
+                        ),
+                        supporting_stages=tuple(st.stages),
+                    )
+                )
+
+            # 2c. Vertical leap kinematics (upward arc followed by downward landing within 2.5s)
+            jump_peak = self._detect_jump_arc(st)
+            if jump_peak is not None:
+                j_start, j_end, j_lift = jump_peak
+                activities.append(
+                    ObservableActivityOutput(
+                        activity_label="JUMPING",
+                        track_label=label,
+                        zone_key=st.zones_visited[0] if st.zones_visited else None,
+                        start_sec=j_start,
+                        end_sec=j_end,
+                        state="KINEMATIC_CANDIDATE",
+                        is_normal=True,
+                        is_experimental=not self.action_model_fine_tuned,
+                        confidence=None,
+                        evidence_summary=(
+                            f"{label} showed a vertical upward leap and landing arc "
+                            f"({round(j_lift, 1)} px vertical lift)."
+                        ),
+                        uncertainty_notes=(
+                            "Vertical bounding-box displacement cue; flagged only when covered by an active rule."
+                        ),
+                        supporting_stages=tuple(st.stages) + ("VERTICAL_JUMP_ARC",),
+                    )
+                )
+
+            # 2d. High-velocity running kinematics
+            if st.max_fast_move_streak >= 2:
+                activities.append(
+                    ObservableActivityOutput(
+                        activity_label="RUNNING",
+                        track_label=label,
+                        zone_key=st.zones_visited[0] if st.zones_visited else None,
+                        start_sec=st.fast_move_first_sec or st.first_sec,
+                        end_sec=st.last_sec,
+                        state="KINEMATIC_CANDIDATE",
+                        is_normal=True,
+                        is_experimental=not self.action_model_fine_tuned,
+                        confidence=None,
+                        evidence_summary=(
+                            f"{label} moved rapidly across {st.max_fast_move_streak} consecutive frame step(s)."
+                        ),
+                        uncertainty_notes=(
+                            "Sustained high horizontal speed cue; flagged only when covered by an active rule."
+                        ),
+                        supporting_stages=tuple(st.stages) + ("FAST_DISPLACEMENT",),
+                    )
+                )
+
             # 3. Multi-stage item interaction corroborated with bag overlap/entry OR torso/pose pocket vanish
             # (Holding an object or setting it visibly down on a table stays routine unless covered by a rule)
             corroborated_bag_concealment = (
@@ -593,26 +698,61 @@ class TemporalActivityStateMachine:
 
         # 5. Append clip-level VideoMAE predictions when available (kept explicitly labelled)
         for p in preds:
+            act_label = str(p["action_label"]).upper()
+            is_unprompted_anomaly = act_label in {
+                "FALLING",
+                "PHYSICAL_ALTERCATION",
+                "MOVING_ITEM_TOWARDS_BAG",
+            }
             activities.append(
                 ObservableActivityOutput(
-                    activity_label=str(p["action_label"]),
+                    activity_label=act_label,
                     track_label=None,
                     zone_key=None,
                     start_sec=0.0,
                     end_sec=0.0,
                     state="ACTION_MODEL_CLIP",
-                    is_normal=str(p["action_label"]) in {
-                        "WALKING",
-                        "PICKING_UP_ITEM",
-                        "PUTTING_ITEM_BACK",
-                        "SHELF_INTERACTION",
-                    },
+                    is_normal=not is_unprompted_anomaly,
                     is_experimental=bool(p.get("is_experimental", True)),
                     confidence=float(p["confidence"]),
-                    evidence_summary=f"Clip action prediction '{p['action_label']}' (raw: {p['raw_label']}).",
+                    evidence_summary=f"Clip action prediction '{act_label}' (raw: {p['raw_label']}).",
                     uncertainty_notes=str(p.get("note", "")),
                     supporting_stages=("VIDEOMAE_CLIP_CLASSIFIER",),
                 )
             )
 
         return activities
+
+    def _detect_jump_arc(
+        self, st: _TrackTemporalState
+    ) -> tuple[float, float, float] | None:
+        """Detect an upward-then-downward bounding-box leap consistent with jumping."""
+        n = min(len(st.positions), len(st.y_tops), len(st.heights))
+        if n < 3:
+            return None
+        sorted_h = sorted(st.heights[:n])
+        med_h = sorted_h[len(sorted_h) // 2]
+        thresh = max(0.08 * med_h, 0.03 * self.frame_height)
+
+        for peak in range(1, n - 1):
+            t_p, _, cy_p = st.positions[peak]
+            _, top_p = st.y_tops[peak]
+            for i in range(peak - 1, -1, -1):
+                t_i, _, cy_i = st.positions[i]
+                _, top_i = st.y_tops[i]
+                if t_p - t_i > 1.5:
+                    break
+                rise_cy = cy_i - cy_p
+                rise_top = top_i - top_p
+                if rise_cy < thresh or rise_top < thresh:
+                    continue
+                for j in range(peak + 1, n):
+                    t_j, _, cy_j = st.positions[j]
+                    _, top_j = st.y_tops[j]
+                    if t_j - t_i > 2.5:
+                        break
+                    drop_cy = cy_j - cy_p
+                    drop_top = top_j - top_p
+                    if drop_cy >= thresh and drop_top >= thresh:
+                        return (t_i, t_j, float(min(rise_cy, drop_cy)))
+        return None

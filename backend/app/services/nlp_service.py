@@ -114,12 +114,22 @@ async def interpret_monitoring_request(
         low_prompt = prompt.lower()
         zone_intent = any(
             term in low_prompt
-            for term in ("restricted", "zone", "area", "storage", "warehouse")
+            for term in (
+                "restricted",
+                "zone",
+                "area",
+                "storage",
+                "warehouse",
+                "enter",
+                "enters",
+                "entering",
+                "trespass",
+            )
         )
         if not zone_intent:
             is_valid = False
             validation_messages.append(
-                "The request did not match a supported event type. Add a clear activity such as restricted-zone entry, falling, unattended object, shelf interaction, or item-to-bag movement."
+                "The request was too vague to map to an observable action or zone. Describe a concrete action (e.g., lifting a hand, jumping, running, falling, restricted-zone entry, unattended object, concealment, or clapping/crouching)."
             )
 
     # Validate timezone
@@ -174,11 +184,31 @@ async def interpret_monitoring_request(
                 f"Zone '{proposed.zone_id}' is not configured. The rule was not saved."
             )
 
-    # Validate model capability
+    # Validate model capability honestly
+    pose_ready = activity_manager.is_pose_ready()
+    action_ready = activity_manager.is_action_ready()
     if proposed.event_type == "possible_item_concealment" and activity_manager.action_health().is_experimental:
         validation_messages.append(
             "Model capability note: 'possible_item_concealment' is experimental until store-specific action weights are fine-tuned; human review remains mandatory."
         )
+    elif proposed.event_type == "hand_raised":
+        if not pose_ready and not action_ready:
+            validation_messages.append(
+                "Model capability note: 'hand_raised' needs RTMPose (POSE_MODEL_PATH) or VideoMAE action recognition loaded to detect raised hands during video analysis."
+            )
+    elif proposed.event_type in {"jumping", "running"}:
+        validation_messages.append(
+            "Model capability note: evaluated using tracked bounding-box motion/vertical kinematics and VideoMAE action predictions when loaded."
+        )
+    elif proposed.event_type in {"physical_altercation", "custom_action"}:
+        if not action_ready:
+            validation_messages.append(
+                f"Model capability note: '{proposed.event_type}' matches VideoMAE clip action labels (load via POST /api/v1/models/action/load) and related motion cues."
+            )
+        else:
+            validation_messages.append(
+                f"Model capability note: '{proposed.event_type}' will match VideoMAE clip predictions; generic Kinetics weights remain experimental."
+            )
 
     if mode == "deterministic_fallback":
         validation_messages.append(

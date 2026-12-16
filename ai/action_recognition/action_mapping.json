@@ -2,6 +2,9 @@
   "description": "Observable surveillance action taxonomy and optional mapping from generic pretrained labels.",
   "observable_actions": [
     "WALKING",
+    "RUNNING",
+    "JUMPING",
+    "HAND_RAISED",
     "PICKING_UP_ITEM",
     "PUTTING_ITEM_BACK",
     "SHELF_INTERACTION",
@@ -13,13 +16,24 @@
   ],
   "generic_label_map": {
     "walking": "WALKING",
-    "jogging": "WALKING",
-    "running": "WALKING",
+    "jogging": "RUNNING",
+    "running": "RUNNING",
+    "sprinting": "RUNNING",
+    "jumping": "JUMPING",
+    "high jump": "JUMPING",
+    "long jump": "JUMPING",
+    "jumpstyle": "JUMPING",
+    "bouncing on trampoline": "JUMPING",
+    "waving hand": "HAND_RAISED",
+    "raising hand": "HAND_RAISED",
     "picking up": "PICKING_UP_ITEM",
     "reaching": "SHELF_INTERACTION",
     "falling": "FALLING",
     "slipping": "FALLING",
+    "slapping": "PHYSICAL_ALTERCATION",
     "wrestling": "PHYSICAL_ALTERCATION",
-    "punching": "PHYSICAL_ALTERCATION"
+    "punching": "PHYSICAL_ALTERCATION",
+    "fighting": "PHYSICAL_ALTERCATION",
+    "kick": "PHYSICAL_ALTERCATION"
   }
 }

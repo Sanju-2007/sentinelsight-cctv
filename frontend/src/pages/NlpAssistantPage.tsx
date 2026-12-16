@@ -15,7 +15,8 @@ interface NlpAssistantPageProps {
 
 const RULE_EXAMPLES = [
   "Alert me if someone takes an object and puts it in their pocket.",
-  "Alert me if there is something suspicious.",
+  "Alert me if someone lifts a hand.",
+  "Alert me if anyone is jumping or running.",
   "Alert me if someone enters the restricted storage room after 10 PM.",
   "Alert me when a bag or box is left unattended.",
 ];
@@ -33,7 +34,12 @@ const FRIENDLY_EVENT_LABELS: Record<string, string> = {
   person_fall: "Possible Person Fall",
   zone_dwell: "Extended Stay in Area",
   unusual_shelf_interaction: "Unusual Shelf Activity",
+  hand_raised: "Hand Raised / Waving",
+  jumping: "Jumping Activity",
+  running: "Running / Fast Movement",
+  physical_altercation: "Possible Physical Altercation",
   suspicious_activity: "Suspicious Activity (All Cues)",
+  custom_action: "Custom Observable Action",
 };
 
 export function NlpAssistantPage({ rules, onRefresh }: NlpAssistantPageProps) {

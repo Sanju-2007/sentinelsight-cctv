@@ -22,6 +22,7 @@ from app.providers.pose import (
     PoseEstimatorProvider,
     PoseHealth,
     RTMPoseOnnxProvider,
+    hand_raised_above_shoulder,
     wrist_near_hip_or_pocket,
 )
 from app.schemas.activity import (
@@ -98,15 +99,29 @@ class ActivityModelManager:
     def estimate_pose(self, frame_bgr, person_bbox_xyxy):
         return self._pose.estimate(frame_bgr, person_bbox_xyxy)
 
-    def estimate_wrist_hip_flags(self, frame_bgr, tracked_people) -> dict[str, bool]:
-        """Run active pose estimator per tracked person and return wrist-near-hip flags."""
+    def estimate_pose_cues(
+        self, frame_bgr, tracked_people
+    ) -> dict[str, tuple[bool, bool]]:
+        """Run active pose estimator per person and return (wrist_near_hip, hand_raised)."""
         if not self.is_pose_ready():
             return {}
-        flags: dict[str, bool] = {}
+        cues: dict[str, tuple[bool, bool]] = {}
         for trk in tracked_people:
             pose = self._pose.estimate(frame_bgr, trk.bbox_xyxy)
-            flags[trk.local_track_label] = wrist_near_hip_or_pocket(pose, trk.bbox_xyxy)
-        return flags
+            cues[trk.local_track_label] = (
+                wrist_near_hip_or_pocket(pose, trk.bbox_xyxy),
+                hand_raised_above_shoulder(pose, trk.bbox_xyxy),
+            )
+        return cues
+
+    def estimate_wrist_hip_flags(self, frame_bgr, tracked_people) -> dict[str, bool]:
+        """Run active pose estimator per tracked person and return wrist-near-hip flags."""
+        return {
+            label: wrist_hip
+            for label, (wrist_hip, _) in self.estimate_pose_cues(
+                frame_bgr, tracked_people
+            ).items()
+        }
 
 
 activity_manager = ActivityModelManager()
@@ -362,9 +377,9 @@ async def analyze_video_activities(
     seen_tracks: set[str] = set()
     for pos_idx, (_frame_idx, offset_sec, boxes) in enumerate(inferred):
         tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
-        wrist_flags = (
+        pose_cues = (
             await asyncio.to_thread(
-                activity_manager.estimate_wrist_hip_flags,
+                activity_manager.estimate_pose_cues,
                 frames_for_models[pos_idx],
                 tracked,
             )
@@ -374,12 +389,14 @@ async def analyze_video_activities(
         track_inputs = []
         for t in tracked:
             seen_tracks.add(t.local_track_label)
+            wrist_hip, hand_up = pose_cues.get(t.local_track_label, (False, False))
             track_inputs.append(
                 FrameTrackInput(
                     local_track_label=t.local_track_label,
                     bbox_xyxy=t.bbox_xyxy,
                     confidence=t.confidence,
-                    pose_wrist_near_hip=wrist_flags.get(t.local_track_label, False),
+                    pose_wrist_near_hip=wrist_hip,
+                    pose_hand_raised=hand_up,
                 )
             )
         object_inputs = [

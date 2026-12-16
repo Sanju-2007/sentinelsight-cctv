@@ -31,8 +31,8 @@ from app.services.detection_service import (
 )
 from app.services.storage_service import storage_manager
 from app.services.event_engine import (
-    ACTIVITY_TO_INCIDENT_CATEGORY,
     evaluate_frame_batches_for_incidents,
+    resolve_activity_incident_mapping,
     select_matching_active_rule,
     should_emit_incident,
 )
@@ -459,7 +459,7 @@ def _evaluate_live_frame_alerts(
     diag_px: float,
     seen_alert_keys: set[tuple[str, str | None]],
     live_alerts: list[LiveAlertSummary],
-    pose_wrist_flags: dict[str, bool] | None = None,
+    pose_cues: dict[str, tuple[bool, bool]] | None = None,
     action_predictions: list[dict] | None = None,
 ) -> None:
     """Advance temporal state machine for one live frame and append any triggered alerts."""
@@ -467,7 +467,7 @@ def _evaluate_live_frame_alerts(
     sm.frame_height = max(1, h)
     sm.diag = diag_px
     sm.proximity_px = diag_px * 0.22
-    wrist_map = pose_wrist_flags or {}
+    cue_map = pose_cues or {}
     sm.process_frame(
         offset_sec,
         [
@@ -475,7 +475,8 @@ def _evaluate_live_frame_alerts(
                 t.local_track_label,
                 t.bbox_xyxy,
                 t.confidence,
-                pose_wrist_near_hip=wrist_map.get(t.local_track_label, False),
+                pose_wrist_near_hip=cue_map.get(t.local_track_label, (False, False))[0],
+                pose_hand_raised=cue_map.get(t.local_track_label, (False, False))[1],
             )
             for t in tracked
         ],
@@ -483,10 +484,7 @@ def _evaluate_live_frame_alerts(
         zones,
     )
     for act in sm.summarize(action_predictions=action_predictions):
-        mapping = ACTIVITY_TO_INCIDENT_CATEGORY.get(act.activity_label)
-        if mapping is None:
-            continue
-        rule_ev_type, inc_cat = mapping
+        rule_ev_type, inc_cat = resolve_activity_incident_mapping(act.activity_label)
         matched_rule = select_matching_active_rule(
             active_rules,
             rule_event_type=rule_ev_type,
@@ -496,6 +494,7 @@ def _evaluate_live_frame_alerts(
             evidence_objects=act.evidence_objects,
             evidence_summary=act.evidence_summary,
             target_class="PERSON" if act.track_label else "OBJECT",
+            activity_label=act.activity_label,
         )
         matched_rule_name = matched_rule.rule_name if matched_rule is not None else None
         if not should_emit_incident(act.is_normal, act.activity_label, matched_rule):
@@ -748,9 +747,9 @@ async def stream_live_video_tracking(
                 offset_sec = round(frame_idx / src_fps, 3)
                 boxes = await asyncio.to_thread(detection_manager.detect, bgr)
                 tracked = tracker.update(boxes, frame_timestamp_sec=offset_sec)
-                pose_wrist_flags = (
+                pose_cues = (
                     await asyncio.to_thread(
-                        activity_manager.estimate_wrist_hip_flags, bgr, tracked
+                        activity_manager.estimate_pose_cues, bgr, tracked
                     )
                     if activity_manager.is_pose_ready() and tracked
                     else {}
@@ -819,7 +818,7 @@ async def stream_live_video_tracking(
                     diag_px=diag_px,
                     seen_alert_keys=seen_alert_keys,
                     live_alerts=live_alerts,
-                    pose_wrist_flags=pose_wrist_flags,
+                    pose_cues=pose_cues,
                     action_predictions=recent_action_preds,
                 )
 

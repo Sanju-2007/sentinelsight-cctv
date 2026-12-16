@@ -14,12 +14,18 @@ The temporal engine currently emits candidates for:
 - Possible fall
 - Shelf interaction
 - Zone dwell (requires contiguous stay inside a configured camera zone polygon)
+- Hand raised / waving (pose upper-body wrist-above-shoulder keypoints or VideoMAE action label)
+- Jumping (vertical leap-and-landing bounding-box arc or VideoMAE action label)
+- Running / fast movement (sustained high horizontal speed or VideoMAE action label)
+- Possible physical altercation (VideoMAE action predictions)
+- Custom observable actions (`custom_action`, filtered by `watched_actions` / `keywords` against VideoMAE clip labels and temporal cues)
 
 These candidates depend on supported detector classes, tracking, configured
-camera zones, sampled frames, and optional pose/action models. Some are
-heuristics or experimental outputs. A rule can narrow events by camera, zone,
-schedule, target class, watched object, and evidence keywords. It cannot
-reliably request an event type that the pipeline does not emit.
+camera zones, sampled frames, and loaded pose/action models (RTMPose ONNX for
+hand-raise keypoints and VideoMAE for clip-level actions). Many action cues are
+heuristics or experimental pretrained outputs; rule filters only trigger on
+signals the active models actually observe. A rule can narrow events by camera,
+zone, schedule, target class, watched object, watched action, and evidence keywords.
 
 ## Drafting and approval
 

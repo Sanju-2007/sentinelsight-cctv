@@ -656,3 +656,80 @@ def test_training_validation_split_helper_and_unseen_label_guard(tmp_path: Path)
     with pytest.raises(RuntimeError, match="unseen labels"):
         train(cfg_path, ds_dir)
 
+
+def test_pose_hand_raise_and_jump_run_kinematics() -> None:
+    """Pose hand-raise helper and temporal kinematics emit HAND_RAISED, JUMPING, and RUNNING cleanly."""
+    from app.providers.pose import PoseKeypoints, hand_raised_above_shoulder
+
+    pose_up = PoseKeypoints(
+        keypoints_xyc=(),
+        left_wrist_xy=(120.0, 40.0),
+        right_wrist_xy=None,
+        torso_aspect_ratio=0.45,
+        model_version="fixture-v1",
+        left_shoulder_xy=(125.0, 90.0),
+        right_shoulder_xy=(155.0, 90.0),
+        nose_xy=(140.0, 65.0),
+    )
+    assert hand_raised_above_shoulder(pose_up, (100.0, 50.0, 180.0, 230.0)) is True
+
+    pose_down = PoseKeypoints(
+        keypoints_xyc=(),
+        left_wrist_xy=(120.0, 150.0),
+        right_wrist_xy=None,
+        torso_aspect_ratio=0.45,
+        model_version="fixture-v1",
+        left_shoulder_xy=(125.0, 90.0),
+        right_shoulder_xy=(155.0, 90.0),
+        nose_xy=(140.0, 65.0),
+    )
+    assert hand_raised_above_shoulder(pose_down, (100.0, 50.0, 180.0, 230.0)) is False
+
+    sm = TemporalActivityStateMachine(frame_width=640, frame_height=480)
+    # Person #101 lifts hand across 2 frames and performs a vertical jump arc across frames
+    sm.process_frame(
+        0.0,
+        [FrameTrackInput("Person #101", (100, 180, 180, 340), 0.9, pose_hand_raised=True)],
+        [],
+        [],
+    )
+    sm.process_frame(
+        0.4,
+        [FrameTrackInput("Person #101", (100, 120, 180, 280), 0.9, pose_hand_raised=True)],
+        [],
+        [],
+    )
+    sm.process_frame(
+        0.8,
+        [FrameTrackInput("Person #101", (100, 185, 180, 345), 0.9, pose_hand_raised=False)],
+        [],
+        [],
+    )
+    # Person #102 sprints horizontally (> 1.25 body heights per second across >= 2 transitions)
+    sm.process_frame(
+        1.0,
+        [FrameTrackInput("Person #102", (40, 180, 110, 320), 0.9)],
+        [],
+        [],
+    )
+    sm.process_frame(
+        1.5,
+        [FrameTrackInput("Person #102", (180, 180, 250, 320), 0.9)],
+        [],
+        [],
+    )
+    sm.process_frame(
+        2.0,
+        [FrameTrackInput("Person #102", (330, 180, 400, 320), 0.9)],
+        [],
+        [],
+    )
+
+    by_key = {(o.track_label, o.activity_label): o for o in sm.summarize()}
+    assert ("Person #101", "HAND_RAISED") in by_key
+    assert by_key[("Person #101", "HAND_RAISED")].is_normal is True
+    assert ("Person #101", "JUMPING") in by_key
+    assert by_key[("Person #101", "JUMPING")].is_normal is True
+    assert ("Person #102", "RUNNING") in by_key
+    assert by_key[("Person #102", "RUNNING")].is_normal is True
+
